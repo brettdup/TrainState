@@ -47,23 +47,38 @@ struct WorkoutDetailView: View {
     var body: some View {
         List {
             Section {
-                Label {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(workout.primaryWorkoutDisplayName)
-                            .font(.headline)
-                        Text(workout.startDate.formatted(date: .abbreviated, time: .shortened))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        if let detailSummary {
-                            Text(detailSummary)
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 14) {
+                        WorkoutTypeBadge(
+                            systemImage: workout.primaryWorkoutSystemImage,
+                            tint: workout.primaryWorkoutTintColor,
+                            size: 56
+                        )
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(workout.primaryWorkoutDisplayName)
+                                .font(.title2.bold())
+                                .lineLimit(2)
+                            Text(workout.startDate.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute()))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                } icon: {
-                    Image(systemName: workout.primaryWorkoutSystemImage)
-                        .foregroundStyle(workout.primaryWorkoutTintColor)
+
+                    if !detailStats.isEmpty {
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            alignment: .leading,
+                            spacing: 10
+                        ) {
+                            ForEach(detailStats, id: \.label) { stat in
+                                NativeStat(label: stat.label, value: stat.value)
+                                    .padding(12)
+                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                        }
+                    }
                 }
+                .padding(.vertical, 6)
             }
 
             WorkoutStructureSection(
@@ -212,7 +227,7 @@ struct WorkoutDetailView: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(.custom(10))
         .navigationTitle("Workout")
-        .navigationBarTitleDisplayMode(.large)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if (workout.exercises ?? []).count > 1 {
@@ -473,6 +488,31 @@ struct WorkoutDetailView: View {
         default:
             return false
         }
+    }
+
+    /// Headline numbers for the header grid, in the order people look for them.
+    private var detailStats: [WorkoutDetailStat] {
+        var stats: [WorkoutDetailStat] = []
+        if workout.duration > 0 {
+            stats.append(WorkoutDetailStat(label: "Duration", value: formattedDuration(workout.duration)))
+        }
+        if let distance = workout.distance, distance > 0 {
+            stats.append(WorkoutDetailStat(label: "Distance", value: String(format: "%.1f km", distance)))
+        }
+        let exercises = workout.exercises ?? []
+        let sets = exercises.reduce(0) { $0 + max($1.sets ?? 0, 0) }
+        if sets > 0 {
+            stats.append(WorkoutDetailStat(label: "Sets", value: "\(sets)"))
+        } else if !exercises.isEmpty {
+            stats.append(WorkoutDetailStat(label: "Exercises", value: "\(exercises.count)"))
+        }
+        if let calories = workout.calories, calories > 0 {
+            stats.append(WorkoutDetailStat(label: "Calories", value: "\(Int(calories)) kcal"))
+        }
+        if let rating = workout.rating, rating > 0 {
+            stats.append(WorkoutDetailStat(label: "Rating", value: String(format: "%.1f/10", rating)))
+        }
+        return Array(stats.prefix(4))
     }
 
     private var detailSummary: String? {
@@ -1201,4 +1241,10 @@ private func makeWorkoutDetailPreviewData() -> (container: ModelContainer, worko
         WorkoutDetailView(workout: preview.workout)
     }
     .modelContainer(preview.container)
+}
+
+/// One number in the workout header's stat grid.
+private struct WorkoutDetailStat: Hashable {
+    let label: String
+    let value: String
 }

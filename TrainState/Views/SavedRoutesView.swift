@@ -23,6 +23,31 @@ struct SavedRoutesView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Button {
+                        showingCreateRoute = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            WorkoutTypeBadge(systemImage: "map.fill", tint: .green, size: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Plan a New Route")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("Draw an area or drop points on the map")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 if savedRoutes.isEmpty {
                     ContentUnavailableView(
                         "No Saved Routes",
@@ -30,6 +55,7 @@ struct SavedRoutesView: View {
                         description: Text("Create reusable running and cycling routes from the map.")
                     )
                 } else {
+                    Section("Saved Routes") {
                     ForEach(savedRoutes) { route in
                         Button {
                             editingRoute = route
@@ -46,8 +72,10 @@ struct SavedRoutesView: View {
                             }
                         }
                     }
+                    }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("Routes")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -55,7 +83,11 @@ struct SavedRoutesView: View {
                         showingCreateRoute = true
                     } label: {
                         Label("New Route", systemImage: "plus")
+                            .labelStyle(.iconOnly)
+                            .fontWeight(.semibold)
                     }
+                    .nativeProminentCircleButton()
+                    .accessibilityLabel("New Route")
                 }
             }
             .sheet(isPresented: $showingCreateRoute) {
@@ -78,36 +110,48 @@ struct SavedRoutesView: View {
     }
 
     private func routeRow(_ route: WorkoutRoute) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
+        HStack(spacing: 14) {
+            Group {
+                if let locations = route.decodedRoute, locations.count > 1 {
+                    RouteShapeThumbnail(locations: locations)
+                } else {
+                    Color(.tertiarySystemFill)
+                        .overlay {
+                            Image(systemName: "map")
+                                .foregroundStyle(.secondary)
+                        }
+                }
+            }
+            .frame(width: 72, height: 72)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
                 Text(route.name ?? "Untitled Route")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                if let locations = route.decodedRoute, locations.count > 1 {
+                    Text("\(String(format: "%.2f", locations.routeDistanceKilometers)) km")
+                        .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No route points saved.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Text("Updated \(route.updatedAt.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.caption)
                     .foregroundStyle(.tertiary)
             }
 
-            if let locations = route.decodedRoute, locations.count > 1 {
-                RouteMapView(route: locations)
-                    .frame(height: 150)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Spacer(minLength: 8)
 
-                HStack {
-                    Label("\(String(format: "%.2f", locations.routeDistanceKilometers)) km", systemImage: "ruler")
-                    Spacer()
-                    Text("Updated \(route.updatedAt.formatted(date: .abbreviated, time: .omitted))")
-                }
+            Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            } else {
-                Text("No route points saved.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+                .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 4)
         .contentShape(Rectangle())
     }
 
@@ -324,4 +368,55 @@ private struct SavedRouteEditorSheet: View {
 #Preview {
     SavedRoutesView()
         .modelContainer(for: [WorkoutRoute.self, Workout.self, WorkoutSubcategoryRating.self], inMemory: true)
+}
+
+/// A lightweight drawing of a route's shape, used as a list thumbnail instead of a live map.
+private struct RouteShapeThumbnail: View {
+    let locations: [CLLocation]
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color.green.opacity(0.18), Color.blue.opacity(0.14)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            GeometryReader { geometry in
+                let points = normalizedPoints(in: geometry.size, inset: 12)
+                Path { path in
+                    guard let first = points.first else { return }
+                    path.move(to: first)
+                    for point in points.dropFirst() {
+                        path.addLine(to: point)
+                    }
+                }
+                .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+                if let start = points.first {
+                    Circle()
+                        .fill(Color.green)
+                        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                        .frame(width: 8, height: 8)
+                        .position(start)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func normalizedPoints(in size: CGSize, inset: CGFloat) -> [CGPoint] {
+        guard locations.count > 1 else { return [] }
+        let latitudes = locations.map(\.coordinate.latitude)
+        let meanLatitude = latitudes.reduce(0, +) / Double(latitudes.count)
+        let scaleX = cos(meanLatitude * .pi / 180)
+        let raw = locations.map { CGPoint(x: $0.coordinate.longitude * scaleX, y: -$0.coordinate.latitude) }
+        guard let minX = raw.map(\.x).min(), let maxX = raw.map(\.x).max(),
+              let minY = raw.map(\.y).min(), let maxY = raw.map(\.y).max() else { return [] }
+        let width = max(maxX - minX, 0.000001)
+        let height = max(maxY - minY, 0.000001)
+        let available = CGSize(width: max(size.width - inset * 2, 1), height: max(size.height - inset * 2, 1))
+        let scale = min(available.width / width, available.height / height)
+        let offsetX = (size.width - width * scale) / 2
+        let offsetY = (size.height - height * scale) / 2
+        return raw.map { CGPoint(x: ($0.x - minX) * scale + offsetX, y: ($0.y - minY) * scale + offsetY) }
+    }
 }

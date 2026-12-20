@@ -81,11 +81,8 @@ struct CalendarView: View {
     private var agendaHeader: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text(selectedDay == nil ? "Weekly agenda" : "Daily agenda")
-                    .font(.title3.bold())
-                Text("Tap a day above to explore your training")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(selectedDay == nil ? "This Week" : "Agenda")
+                    .font(.title2.bold())
             }
             Spacer()
             if selectedDay != nil {
@@ -150,11 +147,7 @@ struct CalendarView: View {
     private func emptyDayRow(for day: Date) -> some View {
         let isFuture = Calendar.current.startOfDay(for: day) > Calendar.current.startOfDay(for: Date())
         return HStack(spacing: 14) {
-            Image(systemName: isFuture ? "calendar" : "leaf.fill")
-                .font(.title3)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 44, height: 44)
-                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            WorkoutTypeBadge(systemImage: isFuture ? "calendar" : "moon.zzz.fill", tint: Color(.systemGray3), size: 40)
             VStack(alignment: .leading, spacing: 4) {
                 Text(isFuture ? "Training ahead" : "No workouts logged")
                     .font(.subheadline.weight(.semibold))
@@ -173,12 +166,10 @@ struct CalendarView: View {
                 moveDisplayedWeek(by: -1)
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(ThemeColor.primaryUi03())
-                    )
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .background(Color(.tertiarySystemFill), in: Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Previous week")
@@ -220,12 +211,10 @@ struct CalendarView: View {
                 moveDisplayedWeek(by: 1)
             } label: {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(ThemeColor.primaryUi03())
-                    )
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .background(Color(.tertiarySystemFill), in: Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Next week")
@@ -312,34 +301,30 @@ struct CalendarView: View {
         return Button {
             selectedDay = day
         } label: {
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 Text(day.formatted(.dateTime.weekday(.narrow)))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
                 Text(dayNumberText(for: day))
-                    .font(.title3.bold())
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                    .font(.system(.body, design: .rounded, weight: isSelected || isToday ? .bold : .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? (isToday ? Color.white : Color(.systemBackground)) : (isToday ? Color.accentColor : Color.primary))
+                    .frame(width: 34, height: 34)
+                    .background {
+                        if isSelected {
+                            Circle().fill(isToday ? Color.accentColor : Color.primary)
+                        }
+                    }
                 HStack(spacing: 3) {
                     ForEach(Array(dayWorkoutTypes(for: dayWorkouts).prefix(3)), id: \.self) { type in
                         Circle().fill(type.tintColor).frame(width: 5, height: 5)
                     }
-                    if dayWorkouts.isEmpty {
-                        Circle().fill(Color.secondary.opacity(0.2)).frame(width: 5, height: 5)
-                    }
                 }
                 .frame(height: 6)
-                Circle()
-                    .fill(isToday ? Color.accentColor : Color.clear)
-                    .frame(width: 4, height: 4)
             }
-            .frame(minWidth: 30, maxWidth: .infinity)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 12)
-            .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.04), in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.4) : Color.clear, lineWidth: 1)
-            }
+            .frame(minWidth: 34, maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(day.formatted(date: .complete, time: .omitted)), \(dayWorkouts.count) workouts\(isToday ? ", today" : "")")
@@ -352,9 +337,8 @@ struct CalendarView: View {
         return VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("TRAINING TIME")
-                        .font(.caption.weight(.semibold))
-                        .tracking(1.2)
+                    Text("Training Time")
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Text(summary.duration)
                         .font(.system(.largeTitle, design: .rounded, weight: .bold))
@@ -364,11 +348,7 @@ struct CalendarView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Image(systemName: "chart.bar.xaxis")
-                    .font(.title2.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 48, height: 48)
-                    .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
+                WorkoutTypeBadge(systemImage: "chart.bar.fill", tint: .accentColor, size: 36)
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 20) { summaryMetrics(count: summary.count, days: activeDays, distance: summary.distance) }

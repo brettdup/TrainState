@@ -31,43 +31,92 @@ struct WorkoutRowView: View {
         }
     }
 
-    // MARK: - Standard Layout (Icon left, content middle, stats right)
+    // MARK: - Standard Layout (Native iOS: badge, title + one detail line, trailing metric)
     private var standardLayout: some View {
-        HStack(alignment: .top, spacing: 12) {
-            iconView(size: 40, iconSize: 18, cornerRadius: 10)
+        HStack(alignment: .center, spacing: 12) {
+            nativeIconView
 
-            VStack(alignment: .leading, spacing: 8) {
-                workoutTitle(font: .headline, lineLimit: 2)
+            VStack(alignment: .leading, spacing: 3) {
+                workoutTitle(font: .body.weight(.semibold), lineLimit: 1)
 
-                classificationLines
+                if let detail = standardDetailLine {
+                    Text(detail)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
                 Text(formattedDate)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                metadataWrap
-
-                if let exerciseSummary {
-                    Text(exerciseSummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                if let notes = workout.notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(notes)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 12)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(primaryMetric)
+                    .font(.subheadline.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let secondaryMetric {
+                    Text(secondaryMetric)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
 
             trailingChevron
-                .padding(.top, 6)
         }
         .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var nativeIconView: some View {
+        WorkoutTypeBadge(
+            systemImage: workout.primaryWorkoutSystemImage,
+            tint: workout.primaryWorkoutTintColor,
+            size: 40
+        )
+        .overlay(alignment: .topTrailing) {
+            if isImportedFromHealthKit {
+                healthKitImportedIcon
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.red)
+                    .padding(3)
+                    .background(Color(.systemBackground), in: Circle())
+                    .offset(x: 5, y: -5)
+            }
+        }
+    }
+
+    /// Categories first, then exercises, then notes: whichever says most about this workout.
+    private var standardDetailLine: String? {
+        if let classificationSummary { return classificationSummary }
+        if let exerciseSummary { return exerciseSummary }
+        if let notes = workout.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+            return notes
+        }
+        return nil
+    }
+
+    private var primaryMetric: String {
+        if let distance = workout.distance, distance > 0 {
+            return String(format: "%.1f km", distance)
+        }
+        return formattedDuration(workout.duration)
+    }
+
+    private var secondaryMetric: String? {
+        if let distance = workout.distance, distance > 0 {
+            if let pace = paceSummary { return pace }
+            return formattedDuration(workout.duration)
+        }
+        let sets = (workout.exercises ?? []).reduce(0) { $0 + max($1.sets ?? 0, 0) }
+        return sets > 0 ? "\(sets) sets" : nil
     }
 
     // MARK: - Stacked Layout (Header row, then categories, then stats row)
