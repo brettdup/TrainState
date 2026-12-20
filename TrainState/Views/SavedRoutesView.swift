@@ -15,6 +15,7 @@ struct SavedRoutesView: View {
     @State private var editingRoute: WorkoutRoute?
     @State private var routeToDelete: WorkoutRoute?
     @State private var showingDeleteConfirmation = false
+    @State private var playingRoute: WorkoutRoute?
 
     private var savedRoutes: [WorkoutRoute] {
         routes.filter { !($0.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
@@ -63,6 +64,16 @@ struct SavedRoutesView: View {
                             routeRow(route)
                         }
                         .buttonStyle(.plain)
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            if (route.decodedRoute?.count ?? 0) > 1 {
+                                Button {
+                                    playingRoute = route
+                                } label: {
+                                    Label("Play", systemImage: "play.fill")
+                                }
+                                .tint(.green)
+                            }
+                        }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 routeToDelete = route
@@ -95,6 +106,13 @@ struct SavedRoutesView: View {
             }
             .sheet(item: $editingRoute) { route in
                 SavedRouteEditorSheet(route: route)
+            }
+            .fullScreenCover(item: $playingRoute) { route in
+                RoutePlaybackView(
+                    route: route.decodedRoute ?? [],
+                    title: route.name ?? "Route",
+                    tint: .green
+                )
             }
             .confirmationDialog("Delete Route", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
                 Button("Delete", role: .destructive) {
@@ -218,6 +236,7 @@ private struct SavedRouteEditorSheet: View {
     @State private var draftWaypoints: [CLLocation]
     @State private var waypointHistory: [[CLLocation]] = []
     @State private var showingFullScreenRoutePlanner = false
+    @State private var showingRoutePlayback = false
 
     init(route: WorkoutRoute?) {
         self.route = route
@@ -274,6 +293,12 @@ private struct SavedRouteEditorSheet: View {
                             .frame(height: 220)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .allowsHitTesting(false)
+
+                        Button {
+                            showingRoutePlayback = true
+                        } label: {
+                            Label("Play Through Route", systemImage: "play.fill")
+                        }
                     }
                 } header: {
                     Text("Map")
@@ -283,6 +308,13 @@ private struct SavedRouteEditorSheet: View {
             }
             .navigationTitle(route == nil ? "New Route" : "Edit Route")
             .navigationBarTitleDisplayMode(.inline)
+            .fullScreenCover(isPresented: $showingRoutePlayback) {
+                RoutePlaybackView(
+                    route: draftRoute,
+                    title: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Route" : name,
+                    tint: .green
+                )
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
