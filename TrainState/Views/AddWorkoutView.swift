@@ -359,7 +359,12 @@ struct AddWorkoutView: View {
             templateLibrarySheet
         }
         .sheet(isPresented: $showingRoutePlanner) {
-            RoutePlannerSheetView(route: plannedRoute, waypoints: plannedRouteWaypoints.isEmpty ? nil : plannedRouteWaypoints, tintColor: type.tintColor) { route, waypoints in
+            RoutePlannerSheetView(
+                route: plannedRoute,
+                waypoints: plannedRouteWaypoints.isEmpty ? nil : plannedRouteWaypoints,
+                tintColor: type.tintColor,
+                suggestedDistanceKilometers: distanceKilometers > 0 ? distanceKilometers : nil
+            ) { route, waypoints in
                 plannedRoute = route
                 plannedRouteWaypoints = waypoints
                 plannedRouteName = nil
