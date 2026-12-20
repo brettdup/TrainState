@@ -1,6 +1,5 @@
 import SwiftUI
 import SwiftData
-import Charts
 import HealthKit
 import UserNotifications
 import CoreLocation
@@ -1775,55 +1774,11 @@ private struct HistoryWeekHeading: View {
 
 private struct HistoryWeeklySummary: View {
     let filter: WorkoutFilter
-    @State private var weekStart = historyWeekStart(Date())
-
-    private var isCurrentWeek: Bool { weekStart == historyWeekStart(Date()) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 4) {
-                Label(isCurrentWeek ? "This Week" : "Week", systemImage: "flame.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.orange)
-                Spacer()
-                Button {
-                    weekStart = Calendar.current.date(byAdding: .day, value: -7, to: weekStart) ?? weekStart
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Previous week")
-                let end = Calendar.current.date(byAdding: .day, value: 6, to: weekStart) ?? weekStart
-                Text("\(weekStart.formatted(.dateTime.day().month())) – \(end.formatted(.dateTime.day().month()))")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Button {
-                    weekStart = Calendar.current.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
-                }
-                .disabled(isCurrentWeek)
-                .accessibilityLabel("Next week")
-            }
-            .font(.subheadline.weight(.semibold))
-            .buttonStyle(.borderless)
-
-            HistoryWeekStats(start: weekStart, filter: filter)
-                .id(weekStart)
-        }
-        .padding(.vertical, 6)
+        HistoryWeekStats(start: historyWeekStart(Date()), filter: filter)
+            .padding(.vertical, 4)
     }
-}
-
-private struct HistoryChartEntry: Identifiable {
-    let id: UUID
-    let day: Date
-    let minutes: Double
-    let color: Color
 }
 
 private struct HistoryWeekStats: View {
@@ -1834,104 +1789,58 @@ private struct HistoryWeekStats: View {
     init(start: Date, filter: WorkoutFilter) {
         self.start = start
         self.filter = filter
-        let previous = Calendar.current.date(byAdding: .day, value: -7, to: start) ?? start
         let end = Calendar.current.date(byAdding: .day, value: 7, to: start) ?? start
-        _workouts = Query(filter: #Predicate<Workout> { $0.startDate >= previous && $0.startDate < end })
+        _workouts = Query(filter: #Predicate<Workout> { $0.startDate >= start && $0.startDate < end })
     }
 
-    private var matching: [Workout] {
+    private var current: [Workout] {
         workouts.filter { filter == .all || $0.resolvedAppleWorkoutActivityType == filter.activityType }
     }
-    private var current: [Workout] { matching.filter { $0.startDate >= start && $0.startDate <= Date() } }
-    private var weekEnd: Date { Calendar.current.date(byAdding: .day, value: 7, to: start) ?? start }
     private var duration: TimeInterval { current.reduce(0) { $0 + max($1.duration, 0) } }
-    private var activeDays: Int { Set(current.map { Calendar.current.startOfDay(for: $0.startDate) }).count }
     private var distance: Double { current.compactMap(\.distance).reduce(0, +) }
-
-    /// Minutes more (positive) or less (negative) than the same point of the previous week.
-    private var comparisonMinutes: Int? {
-        let isCurrent = start == historyWeekStart(Date())
-        let cutoff = isCurrent ? (Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? start) : start
-        let previous = matching.filter { $0.startDate < start && $0.startDate < cutoff }
-        guard !previous.isEmpty else { return nil }
-        return Int((duration - previous.reduce(0) { $0 + max($1.duration, 0) }) / 60)
+    private var days: [Date] {
+        (0..<7).compactMap { Calendar.current.date(byAdding: .day, value: $0, to: start) }
+    }
+    private var activeDays: Int {
+        Set(current.map { Calendar.current.startOfDay(for: $0.startDate) }).count
     }
 
-    private var chartEntries: [HistoryChartEntry] {
-        current.map { workout in
-            HistoryChartEntry(
-                id: workout.id,
-                day: Calendar.current.startOfDay(for: workout.startDate),
-                minutes: max(workout.duration, 0) / 60,
-                color: workout.primaryWorkoutTintColor
-            )
-        }
+    private func dayWorkouts(on day: Date) -> [Workout] {
+        current
+            .filter { Calendar.current.isDate($0.startDate, inSameDayAs: day) }
+            .sorted { $0.duration > $1.duration }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(historyDuration(duration))
-                        .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                        .monospacedDigit()
-                    Text("training")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                if let comparisonMinutes {
-                    let isCurrent = start == historyWeekStart(Date())
-                    let period = isCurrent ? "this point last week" : "last week"
-                    if comparisonMinutes == 0 {
-                        Text("Same as \(period)")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Label(
-                            "\(abs(comparisonMinutes))m \(comparisonMinutes > 0 ? "more" : "less") than \(period)",
-                            systemImage: comparisonMinutes > 0 ? "arrow.up.right" : "arrow.down.right"
-                        )
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(comparisonMinutes > 0 ? Color.green : Color.secondary)
-                    }
-                }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("This Week")
+                    .font(.headline)
+                Spacer()
+                Text("\(activeDays) of 7 days")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
 
-            Chart(chartEntries) { entry in
-                BarMark(
-                    x: .value("Day", entry.day, unit: .day),
-                    y: .value("Minutes", entry.minutes)
+            HStack(spacing: 0) {
+                HistoryNumberColumn(label: "Workouts", value: "\(current.count)")
+                Divider().frame(height: 34)
+                HistoryNumberColumn(label: "Time", value: historyDuration(duration))
+                Divider().frame(height: 34)
+                HistoryNumberColumn(
+                    label: "Distance",
+                    value: distance > 0 ? String(format: "%.1f", distance) : "–",
+                    unit: distance > 0 ? "km" : nil
                 )
-                .foregroundStyle(entry.color.gradient)
-                .cornerRadius(4)
             }
-            .chartXScale(domain: start...weekEnd)
-            .chartXAxis {
-                AxisMarks(values: .stride(by: .day)) { value in
-                    AxisValueLabel(format: .dateTime.weekday(.narrow), centered: true)
-                }
-            }
-            .chartYAxis {
-                AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
-                    AxisGridLine()
-                    AxisValueLabel {
-                        Text("\(Int(value.as(Double.self) ?? 0))m")
-                    }
-                }
-            }
-            .frame(height: 130)
-            .accessibilityLabel("Daily training time this week")
 
-            HStack(spacing: 16) {
-                Label("\(current.count) \(current.count == 1 ? "workout" : "workouts")", systemImage: "figure.mixed.cardio")
-                Label("\(activeDays) active \(activeDays == 1 ? "day" : "days")", systemImage: "calendar")
-                if distance > 0 {
-                    Label(String(format: "%.1f km", distance), systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+            HStack(spacing: 0) {
+                ForEach(days, id: \.self) { day in
+                    HistoryDayCircle(day: day, workouts: dayWorkouts(on: day))
+                        .frame(maxWidth: .infinity)
                 }
             }
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(.secondary)
-            .labelStyle(HistoryCompactLabelStyle())
 
             if filter != .all {
                 Text("Showing \(filter.title) only")
@@ -1942,13 +1851,71 @@ private struct HistoryWeekStats: View {
     }
 }
 
-private struct HistoryCompactLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.icon
-                .imageScale(.small)
-            configuration.title
-                .lineLimit(1)
+private struct HistoryNumberColumn: View {
+    let label: String
+    let value: String
+    var unit: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.title2.weight(.bold))
+                    .monospacedDigit()
+                if let unit {
+                    Text(unit)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 12)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct HistoryDayCircle: View {
+    let day: Date
+    let workouts: [Workout]
+
+    private var isToday: Bool { Calendar.current.isDateInToday(day) }
+    private var isFuture: Bool { day > Date() && !isToday }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                if let first = workouts.first {
+                    Circle()
+                        .fill(first.primaryWorkoutTintColor)
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                } else {
+                    Circle()
+                        .fill(Color(.tertiarySystemFill))
+                        .opacity(isFuture ? 0.5 : 1)
+                }
+            }
+            .frame(width: 32, height: 32)
+            .padding(3)
+            .overlay {
+                if isToday {
+                    Circle().strokeBorder(Color.primary, lineWidth: 2)
+                }
+            }
+
+            Text(day.formatted(.dateTime.weekday(.narrow)))
+                .font(.caption.weight(isToday ? .bold : .regular))
+                .foregroundStyle(isToday ? Color.primary : Color.secondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(day.formatted(.dateTime.weekday(.wide)))
+        .accessibilityValue(workouts.isEmpty ? "No workout" : "\(workouts.count) \(workouts.count == 1 ? "workout" : "workouts")")
     }
 }
