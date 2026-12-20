@@ -33,7 +33,12 @@ final class WalkingRouteService {
     /// Routes through every waypoint in order.
     ///
     /// Throws only `CancellationError`; any other failure becomes a straight leg.
-    func route(through waypoints: [CLLocation], attemptsPerLeg: Int = 3) async throws -> PlannedWalkingRoute {
+    /// `onLeg` is called as each leg is worked out, with nil for a leg drawn as a straight line.
+    func route(
+        through waypoints: [CLLocation],
+        attemptsPerLeg: Int = 3,
+        onLeg: ((Int, [CLLocation]?) -> Void)? = nil
+    ) async throws -> PlannedWalkingRoute {
         guard waypoints.count > 1 else {
             return PlannedWalkingRoute(locations: waypoints, legs: [], straightLegCount: 0)
         }
@@ -41,13 +46,15 @@ final class WalkingRouteService {
         var legs: [[CLLocation]] = []
         var straightLegCount = 0
 
-        for (source, destination) in zip(waypoints, waypoints.dropFirst()) {
+        for (index, (source, destination)) in zip(waypoints, waypoints.dropFirst()).enumerated() {
             try Task.checkCancellation()
             if let leg = try await walkingLeg(from: source.coordinate, to: destination.coordinate, attempts: attemptsPerLeg) {
                 legs.append(leg)
+                onLeg?(index, leg)
             } else {
                 legs.append([source.plannerPoint, destination.plannerPoint])
                 straightLegCount += 1
+                onLeg?(index, nil)
             }
         }
 
@@ -56,6 +63,19 @@ final class WalkingRouteService {
             legs: legs,
             straightLegCount: straightLegCount
         )
+    }
+
+    /// The leg between two points if it's already known, without asking MapKit.
+    func cachedLeg(from source: CLLocationCoordinate2D, to destination: CLLocationCoordinate2D) -> [CLLocation]? {
+        if let cached = legCache[Self.legKey(from: source, to: destination)] {
+            return cached
+        }
+        let sourceLocation = CLLocation(latitude: source.latitude, longitude: source.longitude)
+        let destinationLocation = CLLocation(latitude: destination.latitude, longitude: destination.longitude)
+        if sourceLocation.distance(from: destinationLocation) < directJoinThresholdMeters {
+            return [sourceLocation, destinationLocation]
+        }
+        return nil
     }
 
     /// Stores a leg that was already worked out, so routing the same pair of points again is instant.
