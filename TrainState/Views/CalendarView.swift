@@ -16,6 +16,7 @@ struct CalendarView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     calendarControlsCard
+                    if loadError == nil { weekSummaryCard }
                     agendaHeader
                     if let loadError {
                         VStack(alignment: .leading, spacing: 12) {
@@ -30,8 +31,6 @@ struct CalendarView: View {
                         ForEach(agendaDays, id: \.self) { day in
                             daySection(for: day)
                         }
-                        weekSummaryCard
-                            .padding(.top, 8)
                     }
                 }
                 .padding(.horizontal, 16)
