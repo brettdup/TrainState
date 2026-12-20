@@ -39,8 +39,12 @@ struct RoutePlannerMapView: UIViewRepresentable {
     var onWaypointsWillChange: (([CLLocation]) -> Void)?
     var onWaypointTapped: ((Int) -> Void)?
     var onUserLocationChange: ((CLLocation) -> Void)?
-    /// Called with the line when the user lifts their finger after sketching.
-    var onSketchFinished: (([CLLocationCoordinate2D]) -> Void)?
+    /// While false, taps, drags and drawing on the map are ignored, for example while a drawn
+    /// line is being matched to paths.
+    var allowsEditing: Bool = true
+    /// Called when the user lifts their finger after sketching, with the line and how many
+    /// metres one screen point covers at the current zoom.
+    var onSketchFinished: (([CLLocationCoordinate2D], Double) -> Void)?
 
     func makeUIView(context: Context) -> MKMapView {
         let mapView = MKMapView()
@@ -128,6 +132,8 @@ struct RoutePlannerMapView: UIViewRepresentable {
         private var legOverlays: [RouteLegPolyline] = []
         /// Legs MapKit couldn't route, drawn as straight lines until it can.
         private var straightLegKeys: Set<String> = []
+        /// Set when points were moved onto paths, so their markers glide there.
+        private var animatesNextMarkerMove = false
 
         fileprivate weak var markerPressGesture: UILongPressGestureRecognizer?
         private var draggedWaypointIndex: Int?
@@ -185,7 +191,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard !isSketching, draggedWaypointIndex == nil, let mapView = gesture.view as? MKMapView else { return }
+            guard !isSketching, parent.allowsEditing, draggedWaypointIndex == nil, let mapView = gesture.view as? MKMapView else { return }
             let point = gesture.location(in: mapView)
 
             if let index = waypointIndex(at: point, in: mapView) {
@@ -351,14 +357,23 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 addSketchPoint(point, on: mapView)
             case .ended:
                 addSketchPoint(point, on: mapView)
-                let line = sketchCoordinates
-                clearSketch(on: mapView)
-                parent.onSketchFinished?(line)
+                // The line stays on the map while it's matched to paths.
+                parent.onSketchFinished?(sketchCoordinates, metersPerPoint(on: mapView))
             case .cancelled, .failed:
                 clearSketch(on: mapView)
             default:
                 break
             }
+        }
+
+        /// How many metres one screen point covers in the middle of the map.
+        private func metersPerPoint(on mapView: MKMapView) -> Double {
+            let center = CGPoint(x: mapView.bounds.midX, y: mapView.bounds.midY)
+            let a = mapView.convert(center, toCoordinateFrom: mapView)
+            let b = mapView.convert(CGPoint(x: center.x + 100, y: center.y), toCoordinateFrom: mapView)
+            let meters = CLLocation(latitude: a.latitude, longitude: a.longitude)
+                .distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
+            return max(meters / 100, 0.1)
         }
 
         private func addSketchPoint(_ point: CGPoint, on mapView: MKMapView) {
@@ -456,6 +471,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 directionsTask = nil
                 let straightLegs = legs.filter { $0.style == .straight }.count
                 publish(route: route, status: .ready(straightLegs: straightLegs), revision: revision)
+                moveOntoPaths(waypoints, legs: legs, revision: revision)
                 return
             }
 
@@ -481,9 +497,11 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 self.finishedRevision = revision
                 self.parent.resolvedRoute = result.locations
                 self.parent.status = .ready(straightLegs: result.straightLegCount)
+                let legs = self.currentLegs(for: waypoints)
                 if let mapView {
-                    self.renderLegs(self.currentLegs(for: waypoints), on: mapView)
+                    self.renderLegs(legs, on: mapView)
                 }
+                self.moveOntoPaths(waypoints, legs: legs, revision: revision)
             }
         }
 
@@ -513,6 +531,53 @@ struct RoutePlannerMapView: UIViewRepresentable {
                     locations: [source.plannerPoint, destination.plannerPoint],
                     style: straightLegKeys.contains(key) ? .straight : .pending
                 )
+            }
+        }
+
+        /// Moves each point onto the path its route uses, so a point dropped beside a road, or
+        /// dragged near one, sits on it. MapKit's walking directions start and end on the path
+        /// nearest each point, which is where the point goes. Points next to straight legs stay.
+        private func moveOntoPaths(_ waypoints: [CLLocation], legs: [PlannerLeg], revision: Int) {
+            guard waypoints.count > 1, legs.count == waypoints.count - 1 else { return }
+            let isLoop = waypoints.isClosedLoop
+            var snapped = waypoints
+            var moved = false
+
+            for index in waypoints.indices {
+                if isLoop, index == waypoints.count - 1 { continue }
+                let target: CLLocation?
+                if index < legs.count, legs[index].style == .path {
+                    target = legs[index].locations.first
+                } else if index > 0, legs[index - 1].style == .path {
+                    target = legs[index - 1].locations.last
+                } else {
+                    target = nil
+                }
+                guard let target else { continue }
+                let gap = target.distance(from: waypoints[index])
+                // Already on it, or so far away that the path is probably not what was meant.
+                guard gap > 3, gap < 500 else { continue }
+                snapped[index] = target.plannerPoint
+                moved = true
+            }
+            guard moved else { return }
+            if isLoop {
+                snapped[snapped.count - 1] = snapped[0]
+            }
+
+            // The legs stay the same, so remember them under the moved points.
+            for (index, leg) in legs.enumerated() where leg.style == .path {
+                WalkingRouteService.shared.storeLeg(leg.locations, from: snapped[index].coordinate, to: snapped[index + 1].coordinate)
+            }
+
+            let signature = mapSignature(for: waypoints)
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.routeRevision == revision,
+                      self.draggedWaypointIndex == nil,
+                      self.mapSignature(for: self.parent.waypoints) == signature else { return }
+                self.animatesNextMarkerMove = true
+                self.parent.waypoints = snapped
             }
         }
 
@@ -559,22 +624,24 @@ struct RoutePlannerMapView: UIViewRepresentable {
 
         private func renderLegs(_ legs: [PlannerLeg], on mapView: MKMapView) {
             mapView.removeOverlays(legOverlays)
-            legOverlays = legs.map(makeOverlay)
+            let coordinates = legs.map { RouteOverlap.densified($0.locations.map(\.coordinate)) }
+            let weights = RouteOverlap.sideWeights(for: coordinates, followsPaths: legs.map { $0.style == .path })
+            legOverlays = legs.indices.map { makeOverlay(legs[$0].style, coordinates: coordinates[$0], sideWeights: weights[$0]) }
             mapView.addOverlays(legOverlays, level: .aboveRoads)
         }
 
         private func replaceLeg(_ index: Int, with leg: PlannerLeg, on mapView: MKMapView) {
             guard legOverlays.indices.contains(index) else { return }
             mapView.removeOverlay(legOverlays[index])
-            let overlay = makeOverlay(leg)
+            let overlay = makeOverlay(leg.style, coordinates: RouteOverlap.densified(leg.locations.map(\.coordinate)), sideWeights: [])
             legOverlays[index] = overlay
             mapView.addOverlay(overlay, level: .aboveRoads)
         }
 
-        private func makeOverlay(_ leg: PlannerLeg) -> RouteLegPolyline {
-            let coordinates = leg.locations.map(\.coordinate)
+        private func makeOverlay(_ style: RouteLegPolyline.Style, coordinates: [CLLocationCoordinate2D], sideWeights: [CGFloat]) -> RouteLegPolyline {
             let overlay = RouteLegPolyline(coordinates: coordinates, count: coordinates.count)
-            overlay.style = leg.style
+            overlay.style = style
+            overlay.sideWeights = sideWeights.count == coordinates.count ? sideWeights : []
             return overlay
         }
 
@@ -598,9 +665,18 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 .sorted { $0.index < $1.index }
             let sameMarkers = existing.count == wanted.count
                 && zip(existing, wanted).allSatisfy { $0.index == $1.index && $0.kind == $1.kind }
+            let animates = animatesNextMarkerMove
+            animatesNextMarkerMove = false
             if sameMarkers {
-                for (annotation, target) in zip(existing, wanted) {
-                    annotation.coordinate = target.coordinate
+                let move = {
+                    for (annotation, target) in zip(existing, wanted) {
+                        annotation.coordinate = target.coordinate
+                    }
+                }
+                if animates {
+                    UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .allowUserInteraction], animations: move)
+                } else {
+                    move()
                 }
                 return
             }
@@ -790,27 +866,10 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 return renderer
             }
 
-            guard let polyline = overlay as? MKPolyline else {
-                return MKOverlayRenderer(overlay: overlay)
+            if let leg = overlay as? RouteLegPolyline {
+                return RouteLegRenderer(leg: leg)
             }
-
-            let renderer = MKPolylineRenderer(polyline: polyline)
-            renderer.lineJoin = .round
-            renderer.lineCap = .round
-            switch (polyline as? RouteLegPolyline)?.style ?? .path {
-            case .path:
-                renderer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.85)
-                renderer.lineWidth = 5
-            case .pending:
-                renderer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.45)
-                renderer.lineWidth = 4
-                renderer.lineDashPattern = [2, 8]
-            case .straight:
-                renderer.strokeColor = UIColor.systemOrange.withAlphaComponent(0.9)
-                renderer.lineWidth = 4
-                renderer.lineDashPattern = [8, 6]
-            }
-            return renderer
+            return MKOverlayRenderer(overlay: overlay)
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
@@ -823,6 +882,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 view.annotation = annotation
                 view.transform = .identity
                 view.alpha = 1
+                view.number = waypoint.index
                 view.accessibilityLabel = waypoint.kind.name(index: waypoint.index)
                 return view
             }
@@ -862,10 +922,10 @@ struct RoutePlannerMapView: UIViewRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             if gestureRecognizer === sketchGesture {
-                return isSketching
+                return isSketching && parent.allowsEditing
             }
             if gestureRecognizer === markerPressGesture {
-                guard !isSketching, let mapView = gestureRecognizer.view as? MKMapView else { return false }
+                guard !isSketching, parent.allowsEditing, let mapView = gestureRecognizer.view as? MKMapView else { return false }
                 return waypointIndex(at: gestureRecognizer.location(in: mapView), in: mapView) != nil
             }
             return true
@@ -908,11 +968,235 @@ fileprivate final class RouteLegPolyline: MKPolyline {
     }
 
     var style: Style = .path
+    /// For each point, how far (0 to 1) to draw the line to the right of its direction, so
+    /// where the route passes the same stretch twice the two passes sit side by side.
+    var sideWeights: [CGFloat] = []
 
     var plannerCoordinates: [CLLocationCoordinate2D] {
         var coordinates = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: pointCount)
         getCoordinates(&coordinates, range: NSRange(location: 0, length: pointCount))
         return coordinates
+    }
+}
+
+/// Draws a leg of the route, with arrows showing which way it runs, and shifted to one side
+/// where another part of the route runs along the same stretch.
+fileprivate final class RouteLegRenderer: MKOverlayRenderer {
+    private let leg: RouteLegPolyline
+    /// How far apart, in screen points, the centre of a shifted line moves.
+    private let sideShift: CGFloat = 3.5
+    private let arrowSpacing: CGFloat = 70
+    private let arrowSize: CGFloat = 3.5
+
+    init(leg: RouteLegPolyline) {
+        self.leg = leg
+        super.init(overlay: leg)
+    }
+
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        let count = leg.pointCount
+        guard count > 1, zoomScale > 0 else { return }
+        let mapPoints = leg.points()
+        var points = (0..<count).map { point(for: mapPoints[$0]) }
+
+        let weights = leg.sideWeights
+        if weights.count == count, weights.contains(where: { $0 > 0.01 }) {
+            let shift = sideShift / zoomScale
+            let original = points
+            for index in 0..<count where weights[index] > 0.01 {
+                let previous = original[max(index - 1, 0)]
+                let next = original[min(index + 1, count - 1)]
+                let dx = next.x - previous.x
+                let dy = next.y - previous.y
+                let length = hypot(dx, dy)
+                guard length > 0 else { continue }
+                // To the right of the direction of travel.
+                points[index] = CGPoint(
+                    x: original[index].x - dy / length * shift * weights[index],
+                    y: original[index].y + dx / length * shift * weights[index]
+                )
+            }
+        }
+
+        let color: UIColor
+        let width: CGFloat
+        var dashes: [CGFloat] = []
+        switch leg.style {
+        case .path:
+            color = UIColor.systemBlue.withAlphaComponent(0.85)
+            width = 5
+        case .pending:
+            color = UIColor.systemBlue.withAlphaComponent(0.45)
+            width = 4
+            dashes = [2, 8]
+        case .straight:
+            color = UIColor.systemOrange.withAlphaComponent(0.9)
+            width = 4
+            dashes = [8, 6]
+        }
+
+        let line = CGMutablePath()
+        line.addLines(between: points)
+        context.saveGState()
+        context.addPath(line)
+        context.setStrokeColor(color.cgColor)
+        context.setLineWidth(width / zoomScale)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        if !dashes.isEmpty {
+            context.setLineDash(phase: 0, lengths: dashes.map { $0 / zoomScale })
+        }
+        context.strokePath()
+        context.restoreGState()
+
+        guard leg.style == .path else { return }
+        drawArrows(along: points, zoomScale: zoomScale, in: context)
+    }
+
+    /// Small white chevrons along the line, pointing the way the route runs.
+    private func drawArrows(along points: [CGPoint], zoomScale: MKZoomScale, in context: CGContext) {
+        let spacing = arrowSpacing / zoomScale
+        let size = arrowSize / zoomScale
+        let arrows = CGMutablePath()
+        var nextMark = spacing / 2
+        var travelled: CGFloat = 0
+
+        for (start, end) in zip(points, points.dropFirst()) {
+            let dx = end.x - start.x
+            let dy = end.y - start.y
+            let length = hypot(dx, dy)
+            guard length > 0 else { continue }
+            let ux = dx / length
+            let uy = dy / length
+            while nextMark <= travelled + length {
+                let t = nextMark - travelled
+                let center = CGPoint(x: start.x + ux * t, y: start.y + uy * t)
+                let tip = CGPoint(x: center.x + ux * size, y: center.y + uy * size)
+                let back = CGPoint(x: center.x - ux * size, y: center.y - uy * size)
+                arrows.move(to: CGPoint(x: back.x - uy * size, y: back.y + ux * size))
+                arrows.addLine(to: tip)
+                arrows.addLine(to: CGPoint(x: back.x + uy * size, y: back.y - ux * size))
+                nextMark += spacing
+            }
+            travelled += length
+        }
+
+        context.saveGState()
+        context.addPath(arrows)
+        context.setStrokeColor(UIColor.white.withAlphaComponent(0.95).cgColor)
+        context.setLineWidth(1.8 / zoomScale)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.strokePath()
+        context.restoreGState()
+    }
+}
+
+/// Finds where a route passes the same stretch more than once, so the passes can be drawn
+/// side by side instead of on top of each other.
+enum RouteOverlap {
+    /// Adds points so none are more than `spacing` metres apart; MapKit's lines only have
+    /// points at bends, which is too few to compare two passes along a straight road.
+    static func densified(_ coordinates: [CLLocationCoordinate2D], spacing: Double = 10) -> [CLLocationCoordinate2D] {
+        guard let first = coordinates.first, coordinates.count > 1 else { return coordinates }
+        var result = [first]
+        for (a, b) in zip(coordinates, coordinates.dropFirst()) {
+            let meters = MKMapPoint(a).distance(to: MKMapPoint(b))
+            let pieces = Int((meters / spacing).rounded(.up))
+            if pieces > 1 {
+                for piece in 1..<pieces {
+                    let t = Double(piece) / Double(pieces)
+                    result.append(CLLocationCoordinate2D(
+                        latitude: a.latitude + (b.latitude - a.latitude) * t,
+                        longitude: a.longitude + (b.longitude - a.longitude) * t
+                    ))
+                }
+            }
+            result.append(b)
+        }
+        return result
+    }
+
+    /// For each leg (points no more than about 10 m apart), a weight per point: 1 where
+    /// another part of the route, further along it, runs within `closeness` metres, easing to 0
+    /// either side. Legs that don't follow paths get no weights.
+    static func sideWeights(
+        for legs: [[CLLocationCoordinate2D]],
+        followsPaths: [Bool],
+        closeness: Double = 12,
+        separation: Double = 60
+    ) -> [[CGFloat]] {
+        struct Sample {
+            let leg: Int
+            let index: Int
+            let point: MKMapPoint
+            let along: Double
+        }
+
+        var samples: [Sample] = []
+        var along = 0.0
+        for (legIndex, leg) in legs.enumerated() {
+            for (index, coordinate) in leg.enumerated() {
+                let point = MKMapPoint(coordinate)
+                if index > 0 {
+                    along += MKMapPoint(leg[index - 1]).distance(to: point)
+                }
+                if followsPaths.indices.contains(legIndex), followsPaths[legIndex] {
+                    samples.append(Sample(leg: legIndex, index: index, point: point, along: along))
+                }
+            }
+        }
+
+        var weights = legs.map { [CGFloat](repeating: 0, count: $0.count) }
+        guard let reference = samples.first else { return weights.map { _ in [] } }
+
+        // A grid of cells about `closeness` metres across, so each point is only compared
+        // with points near it.
+        let cell = closeness * MKMapPointsPerMeterAtLatitude(reference.point.coordinate.latitude)
+        struct Cell: Hashable {
+            let x: Int
+            let y: Int
+        }
+        func cellOf(_ point: MKMapPoint) -> Cell {
+            Cell(x: Int((point.x / cell).rounded(.down)), y: Int((point.y / cell).rounded(.down)))
+        }
+        var grid: [Cell: [Int]] = [:]
+        for (index, sample) in samples.enumerated() {
+            grid[cellOf(sample.point), default: []].append(index)
+        }
+
+        for sample in samples {
+            let home = cellOf(sample.point)
+            var shared = false
+            search: for dx in -1...1 {
+                for dy in -1...1 {
+                    for other in grid[Cell(x: home.x + dx, y: home.y + dy)] ?? [] {
+                        let candidate = samples[other]
+                        if abs(candidate.along - sample.along) > separation,
+                           candidate.point.distance(to: sample.point) < closeness {
+                            shared = true
+                            break search
+                        }
+                    }
+                }
+            }
+            if shared {
+                weights[sample.leg][sample.index] = 1
+            }
+        }
+
+        // Ease in and out over a few points so the line bends aside rather than jumping.
+        for legIndex in weights.indices where weights[legIndex].count > 2 {
+            for _ in 0..<3 {
+                let current = weights[legIndex]
+                for index in current.indices {
+                    let previous = current[max(index - 1, 0)]
+                    let next = current[min(index + 1, current.count - 1)]
+                    weights[legIndex][index] = max(current[index], (previous + current[index] + next) / 3)
+                }
+            }
+        }
+        return legs.indices.map { followsPaths.indices.contains($0) && followsPaths[$0] ? weights[$0] : [] }
     }
 }
 
@@ -924,13 +1208,32 @@ private final class RunAreaPolygon: MKPolygon {}
 /// A small dot for the points between the start and the finish, so a route with many
 /// points doesn't fill the map with pins.
 private final class WaypointDotView: MKAnnotationView {
+    private let numberLabel = UILabel()
+
+    /// The point's place in the route, shown in the dot so the order is clear where the
+    /// route passes the same place twice.
+    var number: Int = 0 {
+        didSet {
+            numberLabel.text = "\(number)"
+            numberLabel.font = .systemFont(ofSize: number >= 10 ? 10 : 12, weight: .bold)
+        }
+    }
+
     override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
         super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
-        frame = CGRect(x: 0, y: 0, width: 20, height: 20)
+        frame = CGRect(x: 0, y: 0, width: 24, height: 24)
         backgroundColor = .white
-        layer.cornerRadius = 10
-        layer.borderWidth = 4
+        layer.cornerRadius = 12
+        layer.borderWidth = 3
         layer.borderColor = UIColor.systemBlue.cgColor
+        numberLabel.frame = bounds
+        numberLabel.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        numberLabel.textAlignment = .center
+        numberLabel.textColor = .systemBlue
+        numberLabel.font = .systemFont(ofSize: 12, weight: .bold)
+        numberLabel.adjustsFontSizeToFitWidth = true
+        numberLabel.minimumScaleFactor = 0.7
+        addSubview(numberLabel)
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.25
         layer.shadowRadius = 3
@@ -969,7 +1272,7 @@ private final class RouteWaypointAnnotation: NSObject, MKAnnotation {
             case .start: return "Start"
             case .loopStart: return "Start and Finish"
             case .finish: return "Finish"
-            case .via: return "Point \(index + 1)"
+            case .via: return "Point \(index)"
             }
         }
     }
@@ -1010,6 +1313,8 @@ struct RoutePlannerSheetView: View {
     @State private var generationError: String?
     @State private var area: [CLLocationCoordinate2D]
     @State private var sketchMode: SketchMode?
+    /// True while a drawn line is being fitted to walking paths.
+    @State private var isMatchingSketch = false
     @State private var reopenGeneratorAfterDrawing = false
     @State private var recenterRequest = 0
     @State private var panelHeight: CGFloat = 0
@@ -1058,6 +1363,7 @@ struct RoutePlannerSheetView: View {
                     onWaypointsWillChange: storeUndoState,
                     onWaypointTapped: { waypointPendingRemoval = $0 },
                     onUserLocationChange: { currentLocation = $0 },
+                    allowsEditing: !isMatchingSketch,
                     onSketchFinished: sketchFinished
                 )
                 .ignoresSafeArea()
@@ -1263,13 +1569,18 @@ struct RoutePlannerSheetView: View {
     private func sketchPanel(for mode: SketchMode) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: mode == .area ? "lasso" : "scribble.variable")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(mode == .area ? Color.green : Color.blue)
+                if isMatchingSketch {
+                    ProgressView()
+                        .frame(width: 28, height: 28)
+                } else {
+                    Image(systemName: mode == .area ? "lasso" : "scribble.variable")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(mode == .area ? Color.green : Color.blue)
+                }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(sketchTitle(for: mode))
+                    Text(isMatchingSketch ? "Finding Paths…" : sketchTitle(for: mode))
                         .font(.headline)
-                    Text(sketchInstructions(for: mode))
+                    Text(isMatchingSketch ? "Fitting your line to the walking paths nearby." : sketchInstructions(for: mode))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1312,11 +1623,11 @@ struct RoutePlannerSheetView: View {
             if draftWaypoints.count > 1 {
                 return "Draw on from the red flag, or back from the start, to where you want to go. It joins your route along walking paths."
             }
-            return "Draw from your start to where you want to go. It becomes a route along walking paths."
+            return "Draw from your start to where you want to go. It's fitted to the walking paths nearby."
         case .area:
             return "Drag one finger around where you want to run, then lift it to finish."
         case .route:
-            let base = "Draw roughly where you want to run with one finger. When you lift it, the line becomes a route on walking paths. End where you started for a loop."
+            let base = "Draw roughly where you want to run with one finger. When you lift it, the line is fitted to the walking paths nearby. End where you started for a loop."
             return draftWaypoints.isEmpty ? base : base + " It replaces your current points."
         }
     }
@@ -1432,7 +1743,7 @@ struct RoutePlannerSheetView: View {
         if draftWaypoints.count == 1 {
             return "Tap the map to add the next point, or draw on with the pen. Routes follow walking paths."
         }
-        return "Tap the map to carry on, or tap the line to add a point in between. Hold a point to drag it, or tap it to remove it."
+        return "Tap the map to carry on, or tap the line to add a point in between. Hold a point to drag it; it settles onto the nearest path. Tap a point to remove it."
     }
 
     @ViewBuilder
@@ -1595,6 +1906,11 @@ struct RoutePlannerSheetView: View {
     }
 
     private func stopSketching() {
+        if isMatchingSketch {
+            generationTask?.cancel()
+            generationID += 1
+            isMatchingSketch = false
+        }
         sketchMode = nil
         generationError = nil
         if reopenGeneratorAfterDrawing {
@@ -1603,49 +1919,68 @@ struct RoutePlannerSheetView: View {
         }
     }
 
-    private func sketchFinished(_ line: [CLLocationCoordinate2D]) {
+    private func sketchFinished(_ line: [CLLocationCoordinate2D], metersPerPoint: Double) {
+        // How far the route may stray from the line: about a fingertip at the current zoom.
+        let tolerance = min(max(metersPerPoint * 24, 30), 250)
         switch sketchMode {
         case .area:
             areaDrawn(line)
         case .route:
-            routeSketched(line)
+            matchSketch(line, toleranceMeters: tolerance, extending: false)
         case .extend:
-            routeExtended(line)
+            matchSketch(line, toleranceMeters: tolerance, extending: true)
         case nil:
             break
         }
     }
 
-    /// Turns a rough line into route points; directions between them follow real paths.
-    private func routeSketched(_ line: [CLLocationCoordinate2D]) {
-        guard let points = RouteSketch.waypoints(from: line) else {
-            generationError = "That line is too short. Draw roughly the whole way you want to run."
-            return
-        }
+    /// Fits a rough line to walking paths, as a new route or carrying the current one on.
+    private func matchSketch(_ line: [CLLocationCoordinate2D], toleranceMeters: Double, extending: Bool) {
         generationTask?.cancel()
+        generationID += 1
+        let currentID = generationID
+        let before = draftWaypoints
         isGenerating = false
-        storeUndoState(draftWaypoints)
-        lastGeneration = nil
-        draftWaypoints = points
-        sketchMode = nil
+        isMatchingSketch = true
         generationError = nil
-        generationMessage = "Your sketch now follows walking paths. Drag a point to fix any part, or sketch again."
-        fitRequest += 1
-    }
 
-    /// Carries the route on along a rough line drawn from one of its ends.
-    private func routeExtended(_ line: [CLLocationCoordinate2D]) {
-        guard let points = RouteSketch.extend(draftWaypoints, with: line) else {
-            generationError = "That line is too short. Draw on from your route to where you want to go."
-            return
+        generationTask = Task {
+            do {
+                let points: [CLLocation]?
+                if extending {
+                    points = try await SketchRouteMatcher.extend(before, with: line, toleranceMeters: toleranceMeters)
+                } else if let result = try await SketchRouteMatcher.match(line, toleranceMeters: toleranceMeters) {
+                    SketchRouteMatcher.store(result, reversed: false)
+                    points = result.waypoints
+                } else {
+                    points = nil
+                }
+                guard currentID == generationID, !Task.isCancelled else { return }
+                isMatchingSketch = false
+
+                guard let points, points.count > 1 else {
+                    generationError = extending
+                        ? "That line is too short. Draw on from your route to where you want to go."
+                        : "That line is too short. Draw roughly the whole way you want to run."
+                    return
+                }
+                storeUndoState(before)
+                draftWaypoints = points
+                sketchMode = nil
+                generationError = nil
+                if extending {
+                    generationMessage = "Your route now carries on along walking paths. Undo takes the new part off."
+                } else {
+                    generationMessage = "Your line now follows walking paths. Drag a point to change a part, or sketch again."
+                    fitRequest += 1
+                }
+            } catch {
+                // Cancelled because the line was drawn again or drawing was cancelled.
+                if currentID == generationID {
+                    isMatchingSketch = false
+                }
+            }
         }
-        generationTask?.cancel()
-        isGenerating = false
-        storeUndoState(draftWaypoints)
-        draftWaypoints = points
-        sketchMode = nil
-        generationError = nil
-        generationMessage = "Your route now carries on along walking paths. Undo takes the new part off."
     }
 
     private func areaDrawn(_ outline: [CLLocationCoordinate2D]) {
