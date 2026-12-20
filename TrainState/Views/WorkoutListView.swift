@@ -263,24 +263,18 @@ struct WorkoutListView: View {
                 }
             }
             Section {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(availableFilters, id: \.self) { filter in
-                            Button {
+                NativeSegmentTrack {
+                    ForEach(availableFilters, id: \.self) { filter in
+                        NativeSegmentChip(title: filter.title, isSelected: selectedFilter == filter) {
+                            withAnimation(.snappy(duration: 0.2)) {
                                 selectedFilter = filter
-                                visibleWorkoutLimit = 100
-                            } label: {
-                                Text(filter.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(selectedFilter == filter ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08), in: Capsule())
                             }
-                            .buttonStyle(.borderless)
-                            .accessibilityAddTraits(selectedFilter == filter ? .isSelected : [])
+                            visibleWorkoutLimit = 100
                         }
                     }
                 }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             }
             if selectedFilter != .all {
                 Section {
@@ -472,6 +466,8 @@ struct WorkoutListView: View {
                     HistoryWeekHeading(start: entry.date, filter: selectedFilter)
                     Spacer()
                     Image(systemName: collapsedWeeks.contains(entry.date) ? "chevron.down" : "chevron.up")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
             }
             .buttonStyle(.plain)
@@ -799,7 +795,11 @@ struct WorkoutListView: View {
             }
         } label: {
             Label("Log Workout", systemImage: "plus")
+                .labelStyle(.iconOnly)
+                .fontWeight(.semibold)
         }
+        .nativeProminentCircleButton()
+        .accessibilityLabel("Log Workout")
     }
 
     private func resumeWorkoutSessionDraft() {
@@ -1755,8 +1755,8 @@ private struct HistoryWeekHeading: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(start == historyWeekStart(Date()) ? "This week" : start.formatted(.dateTime.day().month().year()))
-                .font(.headline)
+            Text(start == historyWeekStart(Date()) ? "This Week" : "Week of \(start.formatted(.dateTime.day().month().year()))")
+                .font(.title3.bold())
                 .foregroundStyle(.primary)
             Text("\(historyDuration(matching.reduce(0) { $0 + $1.duration })) · \(matching.count) workouts")
                 .font(.caption)
@@ -1771,27 +1771,32 @@ private struct HistoryWeeklySummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Button {
-                    weekStart = Calendar.current.date(byAdding: .day, value: -7, to: weekStart) ?? weekStart
-                } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .accessibilityLabel("Previous week")
-                Spacer()
-                VStack(spacing: 2) {
-                    Text(weekStart == historyWeekStart(Date()) ? "This week" : "Weekly summary")
-                        .font(.headline)
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(weekStart == historyWeekStart(Date()) ? "This Week" : "Week")
+                        .font(.title2.bold())
                     let end = Calendar.current.date(byAdding: .day, value: 6, to: weekStart) ?? weekStart
                     Text("\(weekStart.formatted(.dateTime.day().month())) – \(end.formatted(.dateTime.day().month().year()))")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button {
+                    weekStart = Calendar.current.date(byAdding: .day, value: -7, to: weekStart) ?? weekStart
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 32, height: 32)
+                        .background(Color(.tertiarySystemFill), in: Circle())
+                }
+                .accessibilityLabel("Previous week")
+                Button {
                     weekStart = Calendar.current.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
                 } label: {
                     Image(systemName: "chevron.right")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 32, height: 32)
+                        .background(Color(.tertiarySystemFill), in: Circle())
                 }
                 .disabled(weekStart >= historyWeekStart(Date()))
                 .accessibilityLabel("Next week")
@@ -1861,8 +1866,8 @@ private struct HistoryWeekStats: View {
                             .foregroundStyle(.secondary)
                         VStack(spacing: 1) {
                             ForEach(daySessions, id: \.id) { workout in
-                                RoundedRectangle(cornerRadius: 3)
-                                    .fill(workout.primaryWorkoutTintColor)
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(workout.primaryWorkoutTintColor.gradient)
                                     .frame(height: max(CGFloat(max(workout.duration, 0) / 60 / maximum) * 64, 2))
                             }
                             if daySessions.isEmpty {
@@ -1871,17 +1876,14 @@ private struct HistoryWeekStats: View {
                         }
                         .frame(height: 70, alignment: .bottom)
                         Text(day.formatted(.dateTime.weekday(.narrow)))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.caption.weight(Calendar.current.isDateInToday(day) ? .bold : .medium))
+                            .foregroundStyle(Calendar.current.isDateInToday(day) ? Color.accentColor : Color.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("\(day.formatted(.dateTime.weekday(.wide).day().month())), \(Int(minutes(on: day))) minutes, \(daySessions.count) workouts")
                 }
             }
-            Text("Daily training time · colours show activity type")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
             if filter != .all {
                 Text("Summary for \(filter.title)")
                     .font(.caption)
@@ -1899,8 +1901,10 @@ private struct HistoryWeekStats: View {
     }
     private func metric(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(value).font(.title3.bold()).monospacedDigit()
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.title3, design: .rounded, weight: .bold))
+                .monospacedDigit()
         }
         .accessibilityElement(children: .combine)
     }

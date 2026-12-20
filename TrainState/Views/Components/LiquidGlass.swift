@@ -50,29 +50,22 @@ struct GlassCardModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        // Native iOS inset-grouped card: solid grouped fill, continuous corners,
+        // no heavy border. A faint hairline keeps it visible on plain backgrounds.
         content
             .background(
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .fill(
-                        colorScheme == .dark
-                            ? Color.white.opacity(prominence == .elevated ? 0.14 : 0.08)
-                            : Color.white.opacity(prominence == .elevated ? 0.94 : 0.66)
-                    )
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color(.secondarySystemGroupedBackground))
                     .shadow(
-                        color: .black.opacity(showsShadow ? (colorScheme == .dark ? 0.20 : 0.08) : 0),
-                        radius: colorScheme == .dark ? (prominence == .elevated ? 9 : 7) : (prominence == .elevated ? 6 : 4),
+                        color: .black.opacity(showsShadow && prominence == .elevated && colorScheme != .dark ? 0.04 : 0),
+                        radius: 8,
                         x: 0,
-                        y: colorScheme == .dark ? 3 : (prominence == .elevated ? 3 : 2)
+                        y: 2
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .strokeBorder(
-                        colorScheme == .dark
-                            ? Color.white.opacity(prominence == .elevated ? 0.18 : 0.14)
-                            : (prominence == .elevated ? Color.black.opacity(0.09) : Color.black.opacity(0.04)),
-                        lineWidth: prominence == .elevated ? 0.8 : 0.6
-                    )
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04), lineWidth: 0.5)
             )
     }
 }

@@ -245,7 +245,12 @@ struct AddWorkoutView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { handleCancelTapped() }
+                    Button {
+                        handleCancelTapped()
+                    } label: {
+                        Label("Cancel", systemImage: "xmark")
+                    }
+                    .accessibilityLabel("Cancel")
                 }
             }
         }
@@ -465,14 +470,22 @@ struct AddWorkoutView: View {
                     Button {
                         quickSavePreset(preset)
                     } label: {
-                        Text(preset.title)
-                            .font(.footnote.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(
-                                RoundedRectangle(cornerRadius: 14)
-                                    .fill(preset.type.tintColor.opacity(colorScheme == .dark ? 0.28 : 0.18))
-                            )
+                        HStack(spacing: 10) {
+                            WorkoutTypeBadge(systemImage: preset.type.systemImage, tint: preset.type.tintColor, size: 30)
+                            Text(preset.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color(.tertiarySystemFill))
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(isSaving || !canAddWorkout)
@@ -483,8 +496,14 @@ struct AddWorkoutView: View {
 
     private var dateCard: some View {
         Section("Date & Time") {
-            DatePicker("Date", selection: $date)
-                .datePickerStyle(.compact)
+            DatePicker(selection: $date) {
+                Label {
+                    Text("Date")
+                } icon: {
+                    WorkoutTypeBadge(systemImage: "calendar", tint: .red, size: 28)
+                }
+            }
+            .datePickerStyle(.compact)
         }
     }
 
@@ -500,10 +519,11 @@ struct AddWorkoutView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .background(
-                                RoundedRectangle(cornerRadius: 32)
-                                    .fill(durationMinutes == mins ? type.tintColor.opacity(0.2) : Color.primary.opacity(0.06))
+                                Capsule()
+                                    .fill(durationMinutes == mins ? type.tintColor : Color(.tertiarySystemFill))
                             )
-                            .foregroundStyle(durationMinutes == mins ? type.tintColor : .primary)
+                            .foregroundStyle(durationMinutes == mins ? Color.white : Color.primary)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
