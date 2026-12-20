@@ -18,6 +18,7 @@ struct WorkoutDetailView: View {
     @Query(sort: \StrengthWorkoutTemplate.updatedAt, order: .reverse) private var strengthTemplates: [StrengthWorkoutTemplate]
     @State private var showingDeleteConfirmation = false
     @State private var showingRouteMapSheet = false
+    @State private var routePlaybackAutoplay = false
     @State private var showingSaveTemplateAlert = false
     @State private var templateName = ""
     @State private var showingExercisePicker = false
@@ -47,73 +48,88 @@ struct WorkoutDetailView: View {
     var body: some View {
         List {
             Section {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 14) {
-                        WorkoutTypeBadge(
-                            systemImage: workout.primaryWorkoutSystemImage,
-                            tint: workout.primaryWorkoutTintColor,
-                            size: 56
-                        )
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(workout.primaryWorkoutDisplayName)
-                                .font(.title2.bold())
-                                .lineLimit(2)
-                            Text(workout.startDate.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute()))
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if !detailStats.isEmpty {
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                            alignment: .leading,
-                            spacing: 10
-                        ) {
-                            ForEach(detailStats, id: \.label) { stat in
-                                NativeStat(label: stat.label, value: stat.value)
-                                    .padding(12)
-                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
+                HStack(spacing: 14) {
+                    WorkoutTypeBadge(
+                        systemImage: workout.primaryWorkoutSystemImage,
+                        tint: workout.primaryWorkoutTintColor,
+                        size: 60
+                    )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(workout.primaryWorkoutDisplayName)
+                            .font(.title2.bold())
+                            .lineLimit(2)
+                        Text(headerDateLine)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        if let sourceLine = headerSourceLine {
+                            Label(sourceLine, systemImage: "heart.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.pink)
                         }
                     }
                 }
                 .padding(.vertical, 6)
             }
 
-            WorkoutStructureSection(
-                title: "Categories",
-                primaryActionTitle: hasClassificationDetails ? "Edit Categories" : "Add Categories",
-                primaryActionSubtitle: categoryActionSubtitle,
-                primaryAction: prepareCategoryAssignment,
-                secondaryActionTitle: "Add Exercises",
-                secondaryActionSubtitle: "Search and select from your library",
-                secondaryAction: { showingExercisePicker = true },
-                categoryItems: categoryDetails,
-                subcategoryItems: subcategoryDetails,
-                emptyStateText: "No categories assigned.",
-                secondaryActionAfterSummaries: true
-            )
-
-            if !(workout.subcategories ?? []).isEmpty {
-                SubcategoryRatingSection(
-                    title: "Subcategory Ratings",
-                    subcategories: (workout.subcategories ?? []).sorted {
-                        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-                    },
-                    ratingsBySubcategoryID: subcategoryRatingsBinding,
-                    tintColor: workout.primaryWorkoutTintColor,
-                    showsBodyPartIcons: (workout.appleWorkoutActivityType?.mappedWorkoutType ?? workout.type) == .strength,
-                    onEditRating: { subcategory in
-                        activeRatingTarget = RatingPickerTarget(
-                            context: "subcategory",
-                            sourceID: subcategory.id,
-                            title: subcategory.name,
-                            subtitle: "Rate how hard this subcategory was hit from 1 to 10.",
-                            clearTitle: "Clear"
-                        )
+            if !detailStats.isEmpty {
+                Section("Workout Details") {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)],
+                        alignment: .leading,
+                        spacing: 16
+                    ) {
+                        ForEach(detailStats, id: \.label) { stat in
+                            NativeStat(label: stat.label, value: stat.value, tint: stat.tint)
+                        }
                     }
-                )
+                    .padding(.vertical, 6)
+                }
+            }
+
+            if let route = workout.route?.decodedRoute, !route.isEmpty {
+                Section {
+                    RouteMapView(route: route)
+                        .frame(height: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .allowsHitTesting(false)
+                        .overlay(alignment: .bottomTrailing) {
+                            Button {
+                                routePlaybackAutoplay = true
+                                showingRouteMapSheet = true
+                            } label: {
+                                Label("Play Route", systemImage: "play.fill")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .nativePrimaryActionButton()
+                            .tint(workout.primaryWorkoutTintColor)
+                            .padding(12)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            routePlaybackAutoplay = false
+                            showingRouteMapSheet = true
+                        }
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                } header: {
+                    Text("Route")
+                }
+            } else if shouldShowRouteUnavailableState {
+                Section {
+                    Label {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("No route data available")
+                                .font(.subheadline.weight(.semibold))
+                            Text("HealthKit imported the workout details, but this source did not provide a GPS track. Garmin workouts commonly appear this way because Garmin does not send their GPS routes to Apple Health.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "map.slash")
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Route")
+                }
             }
 
             if let exercises = workout.exercises, !exercises.isEmpty {
@@ -167,46 +183,46 @@ struct WorkoutDetailView: View {
                 }
             }
 
+            WorkoutStructureSection(
+                title: "Categories",
+                primaryActionTitle: hasClassificationDetails ? "Edit Categories" : "Add Categories",
+                primaryActionSubtitle: categoryActionSubtitle,
+                primaryAction: prepareCategoryAssignment,
+                secondaryActionTitle: "Add Exercises",
+                secondaryActionSubtitle: "Search and select from your library",
+                secondaryAction: { showingExercisePicker = true },
+                categoryItems: categoryDetails,
+                subcategoryItems: subcategoryDetails,
+                emptyStateText: "No categories assigned.",
+                secondaryActionAfterSummaries: true
+            )
+
+            if !(workout.subcategories ?? []).isEmpty {
+                SubcategoryRatingSection(
+                    title: "Subcategory Ratings",
+                    subcategories: (workout.subcategories ?? []).sorted {
+                        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                    },
+                    ratingsBySubcategoryID: subcategoryRatingsBinding,
+                    tintColor: workout.primaryWorkoutTintColor,
+                    showsBodyPartIcons: (workout.appleWorkoutActivityType?.mappedWorkoutType ?? workout.type) == .strength,
+                    onEditRating: { subcategory in
+                        activeRatingTarget = RatingPickerTarget(
+                            context: "subcategory",
+                            sourceID: subcategory.id,
+                            title: subcategory.name,
+                            subtitle: "Rate how hard this subcategory was hit from 1 to 10.",
+                            clearTitle: "Clear"
+                        )
+                    }
+                )
+            }
+
             if let notes = workout.notes, !notes.isEmpty {
                 Section {
                     Text(notes)
                 } header: {
                     Text("Notes")
-                }
-            }
-
-            if let route = workout.route?.decodedRoute, !route.isEmpty {
-                Section {
-                    RouteMapView(route: route)
-                        .frame(height: 230)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            showingRouteMapSheet = true
-                        }
-
-                    Button("Open Route Map") {
-                        showingRouteMapSheet = true
-                    }
-                } header: {
-                    Text("Route")
-                }
-            } else if shouldShowRouteUnavailableState {
-                Section {
-                    Label {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("No route data available")
-                                .font(.subheadline.weight(.semibold))
-                            Text("HealthKit imported the workout details, but this source did not provide a GPS track. Garmin workouts commonly appear this way because Garmin does not send their GPS routes to Apple Health.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "map.slash")
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("Route")
                 }
             }
 
@@ -286,9 +302,14 @@ struct WorkoutDetailView: View {
         } message: {
             Text("Save this workout's exercises as a reusable strength template.")
         }
-        .sheet(isPresented: $showingRouteMapSheet) {
+        .fullScreenCover(isPresented: $showingRouteMapSheet) {
             if let route = workout.route?.decodedRoute, !route.isEmpty {
-                RouteMapSheetView(route: route)
+                RoutePlaybackView(
+                    route: route,
+                    title: workout.primaryWorkoutDisplayName,
+                    tint: workout.primaryWorkoutTintColor,
+                    autoplay: routePlaybackAutoplay
+                )
             } else {
                 EmptyView()
             }
@@ -490,29 +511,70 @@ struct WorkoutDetailView: View {
         }
     }
 
-    /// Headline numbers for the header grid, in the order people look for them.
+    /// "Sat 19 Dec · 07:30–08:42", like the Fitness app's workout header.
+    private var headerDateLine: String {
+        let start = workout.startDate
+        let day = start.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
+        let startTime = start.formatted(date: .omitted, time: .shortened)
+        guard workout.duration > 0 else { return "\(day) · \(startTime)" }
+        let endTime = start.addingTimeInterval(workout.duration).formatted(date: .omitted, time: .shortened)
+        return "\(day) · \(startTime)–\(endTime)"
+    }
+
+    private var headerSourceLine: String? {
+        guard let hkUUID = workout.hkUUID, !hkUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return "From Apple Health"
+    }
+
+    /// Headline numbers for the Workout Details grid, in the order people look for them.
     private var detailStats: [WorkoutDetailStat] {
         var stats: [WorkoutDetailStat] = []
         if workout.duration > 0 {
-            stats.append(WorkoutDetailStat(label: "Duration", value: formattedDuration(workout.duration)))
+            stats.append(WorkoutDetailStat(label: "Workout Time", value: formattedClockDuration(workout.duration), tint: .orange))
         }
         if let distance = workout.distance, distance > 0 {
-            stats.append(WorkoutDetailStat(label: "Distance", value: String(format: "%.1f km", distance)))
+            stats.append(WorkoutDetailStat(label: "Distance", value: String(format: "%.2f km", distance), tint: .blue))
+            if workout.duration > 0 {
+                switch workout.type {
+                case .cycling:
+                    stats.append(WorkoutDetailStat(label: "Avg Speed", value: String(format: "%.1f km/h", distance / workout.duration * 3600), tint: .teal))
+                case .swimming:
+                    let secondsPer100 = Int(workout.duration / (distance * 10))
+                    stats.append(WorkoutDetailStat(label: "Avg Pace", value: String(format: "%d:%02d /100m", secondsPer100 / 60, secondsPer100 % 60), tint: .teal))
+                default:
+                    let secondsPerKm = Int(workout.duration / distance)
+                    stats.append(WorkoutDetailStat(label: "Avg Pace", value: String(format: "%d:%02d /km", secondsPerKm / 60, secondsPerKm % 60), tint: .teal))
+                }
+            }
+        }
+        if let calories = workout.calories, calories > 0 {
+            stats.append(WorkoutDetailStat(label: "Active Energy", value: "\(Int(calories)) kcal", tint: .pink))
         }
         let exercises = workout.exercises ?? []
         let sets = exercises.reduce(0) { $0 + max($1.sets ?? 0, 0) }
-        if sets > 0 {
-            stats.append(WorkoutDetailStat(label: "Sets", value: "\(sets)"))
-        } else if !exercises.isEmpty {
-            stats.append(WorkoutDetailStat(label: "Exercises", value: "\(exercises.count)"))
+        if !exercises.isEmpty {
+            stats.append(WorkoutDetailStat(label: "Exercises", value: "\(exercises.count)", tint: .purple))
         }
-        if let calories = workout.calories, calories > 0 {
-            stats.append(WorkoutDetailStat(label: "Calories", value: "\(Int(calories)) kcal"))
+        if sets > 0 {
+            stats.append(WorkoutDetailStat(label: "Sets", value: "\(sets)", tint: .indigo))
         }
         if let rating = workout.rating, rating > 0 {
-            stats.append(WorkoutDetailStat(label: "Rating", value: String(format: "%.1f/10", rating)))
+            stats.append(WorkoutDetailStat(label: "Effort", value: String(format: "%.1f/10", rating), tint: .green))
         }
-        return Array(stats.prefix(4))
+        return Array(stats.prefix(6))
+    }
+
+    private func formattedClockDuration(_ duration: TimeInterval) -> String {
+        let total = Int(duration)
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
     }
 
     private var detailSummary: String? {
@@ -1244,7 +1306,8 @@ private func makeWorkoutDetailPreviewData() -> (container: ModelContainer, worko
 }
 
 /// One number in the workout header's stat grid.
-private struct WorkoutDetailStat: Hashable {
+private struct WorkoutDetailStat {
     let label: String
     let value: String
+    let tint: Color
 }
