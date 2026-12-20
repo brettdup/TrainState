@@ -14,9 +14,8 @@ struct CalendarView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                LazyVStack(alignment: .leading, spacing: 12) {
                     calendarControlsCard
-                    if loadError == nil { weekSummaryCard }
                     agendaHeader
                     if let loadError {
                         VStack(alignment: .leading, spacing: 12) {
@@ -31,10 +30,13 @@ struct CalendarView: View {
                         ForEach(agendaDays, id: \.self) { day in
                             daySection(for: day)
                         }
+                        weekSummaryCard
+                            .padding(.top, 8)
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 16)
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Calendar")
@@ -82,7 +84,7 @@ struct CalendarView: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text(selectedDay == nil ? "This Week" : "Agenda")
-                    .font(.title2.bold())
+                    .font(.title3.bold())
             }
             Spacer()
             if selectedDay != nil {
@@ -95,7 +97,7 @@ struct CalendarView: View {
 
     private func daySection(for day: Date) -> some View {
         let dayWorkouts = workoutsForDay(day)
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 10) {
             daySectionHeader(for: day, workouts: dayWorkouts)
             if dayWorkouts.isEmpty {
                 emptyDayRow(for: day)
@@ -118,7 +120,7 @@ struct CalendarView: View {
                 }
             }
         }
-        .padding(18)
+        .padding(14)
         .glassCard(showsShadow: false)
     }
 
@@ -146,8 +148,8 @@ struct CalendarView: View {
 
     private func emptyDayRow(for day: Date) -> some View {
         let isFuture = Calendar.current.startOfDay(for: day) > Calendar.current.startOfDay(for: Date())
-        return HStack(spacing: 14) {
-            WorkoutTypeBadge(systemImage: isFuture ? "calendar" : "moon.zzz.fill", tint: Color(.systemGray3), size: 40)
+        return HStack(spacing: 12) {
+            WorkoutTypeBadge(systemImage: isFuture ? "calendar" : "moon.zzz.fill", tint: Color(.systemGray3), size: 34)
             VStack(alignment: .leading, spacing: 4) {
                 Text(isFuture ? "Training ahead" : "No workouts logged")
                     .font(.subheadline.weight(.semibold))
@@ -157,17 +159,17 @@ struct CalendarView: View {
             }
             Spacer()
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 2)
     }
 
     private var weekNavigatorCard: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Button {
                 moveDisplayedWeek(by: -1)
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 36, height: 36)
+                    .frame(width: 30, height: 30)
                     .background(Color(.tertiarySystemFill), in: Circle())
                     .contentShape(Circle())
             }
@@ -212,7 +214,7 @@ struct CalendarView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 36, height: 36)
+                    .frame(width: 30, height: 30)
                     .background(Color(.tertiarySystemFill), in: Circle())
                     .contentShape(Circle())
             }
@@ -233,12 +235,12 @@ struct CalendarView: View {
     }
 
     private var calendarControlsCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 8) {
             displayModePicker
             weekNavigatorCard
             weekStripCard
         }
-        .padding(16)
+        .padding(12)
         .glassCard(showsShadow: false)
     }
 
@@ -301,7 +303,7 @@ struct CalendarView: View {
         return Button {
             selectedDay = day
         } label: {
-            VStack(spacing: 6) {
+            VStack(spacing: 3) {
                 Text(day.formatted(.dateTime.weekday(.narrow)))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -309,7 +311,7 @@ struct CalendarView: View {
                     .font(.system(.body, design: .rounded, weight: isSelected || isToday ? .bold : .medium))
                     .monospacedDigit()
                     .foregroundStyle(isSelected ? (isToday ? Color.white : Color(.systemBackground)) : (isToday ? Color.accentColor : Color.primary))
-                    .frame(width: 34, height: 34)
+                    .frame(width: 30, height: 30)
                     .background {
                         if isSelected {
                             Circle().fill(isToday ? Color.accentColor : Color.primary)
@@ -322,8 +324,8 @@ struct CalendarView: View {
                 }
                 .frame(height: 6)
             }
-            .frame(minWidth: 34, maxWidth: .infinity)
-            .padding(.vertical, 4)
+            .frame(minWidth: 30, maxWidth: .infinity)
+            .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -334,14 +336,14 @@ struct CalendarView: View {
     private var weekSummaryCard: some View {
         let summary = weekSummary(for: workoutsInDisplayedPeriod)
         let activeDays = Set(workoutsInDisplayedPeriod.map { Calendar.current.startOfDay(for: $0.startDate) }).count
-        return VStack(alignment: .leading, spacing: 18) {
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Training Time")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Text(summary.duration)
-                        .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                        .font(.system(.title, design: .rounded, weight: .bold))
                         .monospacedDigit()
                     Text(displayedRangeSubtitle)
                         .font(.caption)
@@ -359,7 +361,7 @@ struct CalendarView: View {
             trainingDistribution
             categorySummaryChips
         }
-        .padding(20)
+        .padding(16)
         .glassCard(showsShadow: false)
     }
 
