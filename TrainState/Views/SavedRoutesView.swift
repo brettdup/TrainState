@@ -234,7 +234,7 @@ private struct SavedRouteEditorSheet: View {
                 } header: {
                     Text("Map")
                 } footer: {
-                    Text("Open the full-screen map to add points, press and drag markers, undo the last edit, or clear the full route. Add at least a start and finish point.")
+                    Text("Open the full-screen map to add and move points, or generate a loop or a start-to-finish route for a set distance. Add at least a start and finish point.")
                 }
             }
             .navigationTitle(route == nil ? "New Route" : "Edit Route")
