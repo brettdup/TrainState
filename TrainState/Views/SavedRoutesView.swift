@@ -1,5 +1,6 @@
 import SwiftData
 import SwiftUI
+import UIKit
 import CoreLocation
 
 struct SavedRoutesView: View {
@@ -131,7 +132,10 @@ struct SavedRoutesView: View {
         HStack(spacing: 14) {
             Group {
                 if let locations = route.decodedRoute, locations.count > 1 {
-                    RouteShapeThumbnail(locations: locations)
+                    RouteMapThumbnail(
+                        locations: locations,
+                        cacheKey: "\(route.id.uuidString)-\(route.updatedAt.timeIntervalSince1970)-\(locations.count)"
+                    )
                 } else {
                     Color(.tertiarySystemFill)
                         .overlay {
@@ -402,7 +406,57 @@ private struct SavedRouteEditorSheet: View {
         .modelContainer(for: [WorkoutRoute.self, Workout.self, WorkoutSubcategoryRating.self], inMemory: true)
 }
 
-/// A lightweight drawing of a route's shape, used as a list thumbnail instead of a live map.
+/// A small map picture of the route, with the route drawn on top. Shows the route's shape
+/// on its own until the map picture is ready, or if it can't be made.
+private struct RouteMapThumbnail: View {
+    let locations: [CLLocation]
+    let cacheKey: String
+    var size = CGSize(width: 72, height: 72)
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+    @State private var image: UIImage?
+
+    private var key: String {
+        "\(cacheKey)-\(Int(size.width))x\(Int(size.height))@\(Int(displayScale))-\(colorScheme == .dark ? "dark" : "light")"
+    }
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .transition(.opacity)
+            } else {
+                RouteShapeThumbnail(locations: locations)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .animation(.easeOut(duration: 0.2), value: image != nil)
+        .task(id: key) {
+            let cache = RouteMapSnapshotCache.shared
+            if let cached = cache.cachedImage(for: key, scale: displayScale) {
+                image = cached
+                return
+            }
+            image = nil
+            let made = await cache.image(
+                for: key,
+                locations: locations,
+                size: size,
+                scale: displayScale,
+                dark: colorScheme == .dark
+            )
+            if !Task.isCancelled, let made {
+                image = made
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// A lightweight drawing of a route's shape, shown while the map picture loads.
 private struct RouteShapeThumbnail: View {
     let locations: [CLLocation]
 
