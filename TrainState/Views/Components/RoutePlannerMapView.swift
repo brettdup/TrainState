@@ -27,8 +27,10 @@ struct RoutePlannerMapView: UIViewRepresentable {
     var fitRequest: Int = 0
     /// The outline of the area generated routes should stay in, shaded on the map.
     var area: [CLLocationCoordinate2D] = []
-    /// While true, dragging a finger draws a new area instead of moving the map.
-    var isDrawingArea: Bool = false
+    /// While true, dragging one finger draws a line (an area or a rough route) instead of moving the map.
+    var isSketching: Bool = false
+    /// The colour of the line under the finger while sketching.
+    var sketchColor: UIColor = .systemGreen
     /// Change this value to follow the user's location again.
     var recenterRequest: Int = 0
     /// Height of anything floating over the bottom of the map, so the Maps logo and a fitted
@@ -37,8 +39,8 @@ struct RoutePlannerMapView: UIViewRepresentable {
     var onWaypointsWillChange: (([CLLocation]) -> Void)?
     var onWaypointTapped: ((Int) -> Void)?
     var onUserLocationChange: ((CLLocation) -> Void)?
-    /// Called with the outline when the user lifts their finger after drawing an area.
-    var onAreaDrawn: (([CLLocationCoordinate2D]) -> Void)?
+    /// Called with the line when the user lifts their finger after sketching.
+    var onSketchFinished: (([CLLocationCoordinate2D]) -> Void)?
 
     func makeUIView(context: Context) -> MKMapView {
         let mapView = MKMapView()
@@ -101,10 +103,10 @@ struct RoutePlannerMapView: UIViewRepresentable {
         private var draggedWaypointIndex: Int?
         private var lastReportedUserLocation: CLLocation?
         fileprivate weak var areaDrawGesture: UIPanGestureRecognizer?
-        private var isDrawingArea = false
+        private var isSketching = false
         private var sketchCoordinates: [CLLocationCoordinate2D] = []
         private var lastSketchPoint: CGPoint?
-        private var sketchOverlay: AreaSketchPolyline?
+        private var sketchOverlay: SketchPolyline?
         private var renderedAreaSignature = ""
         private var lastRecenterRequest = 0
 
@@ -147,7 +149,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
         // MARK: - Gestures
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard !isDrawingArea, let mapView = gesture.view as? MKMapView else { return }
+            guard !isSketching, let mapView = gesture.view as? MKMapView else { return }
             let point = gesture.location(in: mapView)
 
             if let index = nearestWaypointIndex(to: point, in: mapView) {
@@ -167,7 +169,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
         }
 
         @objc func handlePointDrag(_ gesture: UIPanGestureRecognizer) {
-            guard !isDrawingArea, let mapView = gesture.view as? MKMapView else { return }
+            guard !isSketching, let mapView = gesture.view as? MKMapView else { return }
             let point = gesture.location(in: mapView)
 
             switch gesture.state {
@@ -219,9 +221,9 @@ struct RoutePlannerMapView: UIViewRepresentable {
 
         /// Switches between moving the map and drawing an area with one finger.
         func syncDrawingMode(on mapView: MKMapView) {
-            let shouldDraw = parent.isDrawingArea
-            guard shouldDraw != isDrawingArea else { return }
-            isDrawingArea = shouldDraw
+            let shouldDraw = parent.isSketching
+            guard shouldDraw != isSketching else { return }
+            isSketching = shouldDraw
 
             areaDrawGesture?.isEnabled = shouldDraw
             mapView.isScrollEnabled = !shouldDraw
@@ -237,7 +239,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
         }
 
         @objc func handleAreaDraw(_ gesture: UIPanGestureRecognizer) {
-            guard isDrawingArea, let mapView = gesture.view as? MKMapView else { return }
+            guard isSketching, let mapView = gesture.view as? MKMapView else { return }
             let point = gesture.location(in: mapView)
 
             switch gesture.state {
@@ -254,7 +256,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 addSketchPoint(point, on: mapView)
                 let outline = sketchCoordinates
                 clearSketch(on: mapView)
-                parent.onAreaDrawn?(outline)
+                parent.onSketchFinished?(outline)
             case .cancelled, .failed:
                 clearSketch(on: mapView)
             default:
@@ -273,7 +275,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 sketchOverlay = nil
                 return
             }
-            let overlay = AreaSketchPolyline(coordinates: sketchCoordinates, count: sketchCoordinates.count)
+            let overlay = SketchPolyline(coordinates: sketchCoordinates, count: sketchCoordinates.count)
             mapView.addOverlay(overlay)
             sketchOverlay = overlay
         }
@@ -596,10 +598,10 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 return renderer
             }
 
-            if let sketch = overlay as? AreaSketchPolyline {
+            if let sketch = overlay as? SketchPolyline {
                 let renderer = MKPolylineRenderer(polyline: sketch)
-                renderer.strokeColor = UIColor.systemGreen
-                renderer.lineWidth = 3
+                renderer.strokeColor = parent.sketchColor
+                renderer.lineWidth = 4
                 renderer.lineJoin = .round
                 renderer.lineCap = .round
                 return renderer
@@ -654,7 +656,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             if gestureRecognizer === areaDrawGesture {
-                return isDrawingArea
+                return isSketching
             }
 
             guard let panGesture = gestureRecognizer as? UIPanGestureRecognizer,
@@ -662,7 +664,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 return true
             }
 
-            guard !isDrawingArea,
+            guard !isSketching,
                   panGesture.numberOfTouches <= 1,
                   nearestWaypointIndex(to: panGesture.location(in: mapView), in: mapView) != nil else {
                 return false
@@ -697,8 +699,8 @@ struct RoutePlannerMapView: UIViewRepresentable {
 
 /// The walking route, kept apart from the area overlays so redrawing one leaves the others.
 private final class PlannedRoutePolyline: MKPolyline {}
-/// The line under the finger while an area is being drawn.
-private final class AreaSketchPolyline: MKPolyline {}
+/// The line under the finger while an area or a rough route is being drawn.
+private final class SketchPolyline: MKPolyline {}
 /// The area generated routes stay in.
 private final class RunAreaPolygon: MKPolygon {}
 
@@ -764,7 +766,7 @@ struct RoutePlannerSheetView: View {
     @State private var generationMessage: String?
     @State private var generationError: String?
     @State private var area: [CLLocationCoordinate2D]
-    @State private var isDrawingArea = false
+    @State private var sketchMode: SketchMode?
     @State private var reopenGeneratorAfterDrawing = false
     @State private var recenterRequest = 0
     @State private var panelHeight: CGFloat = 0
@@ -806,20 +808,21 @@ struct RoutePlannerSheetView: View {
                     displayMode: displayMode,
                     fitRequest: fitRequest,
                     area: area,
-                    isDrawingArea: isDrawingArea,
+                    isSketching: sketchMode != nil,
+                    sketchColor: sketchMode == .route ? .systemBlue : .systemGreen,
                     recenterRequest: recenterRequest,
                     bottomObstruction: panelHeight + 8,
                     onWaypointsWillChange: storeUndoState,
                     onWaypointTapped: { waypointPendingRemoval = $0 },
                     onUserLocationChange: { currentLocation = $0 },
-                    onAreaDrawn: areaDrawn
+                    onSketchFinished: sketchFinished
                 )
                 .ignoresSafeArea()
 
                 VStack(spacing: 0) {
                     HStack {
                         Spacer()
-                        if !isDrawingArea {
+                        if sketchMode == nil {
                             mapControls
                         }
                     }
@@ -851,7 +854,7 @@ struct RoutePlannerSheetView: View {
                         dismiss()
                     }
                     .fontWeight(.semibold)
-                    .disabled(!canUseRoute || isDrawingArea)
+                    .disabled(!canUseRoute || sketchMode != nil)
                 }
             }
             .sheet(isPresented: $showingGenerator) {
@@ -886,7 +889,7 @@ struct RoutePlannerSheetView: View {
             .onDisappear {
                 generationTask?.cancel()
             }
-            .animation(.snappy, value: isDrawingArea)
+            .animation(.snappy, value: sketchMode)
             .animation(.snappy, value: lastGeneration != nil)
         }
         .tint(tintColor)
@@ -897,8 +900,8 @@ struct RoutePlannerSheetView: View {
     /// A floating card over the bottom of the map, like the one in Apple Maps.
     private var bottomPanel: some View {
         Group {
-            if isDrawingArea {
-                drawingPanel
+            if let sketchMode {
+                sketchPanel(for: sketchMode)
             } else {
                 editingPanel
             }
@@ -938,6 +941,19 @@ struct RoutePlannerSheetView: View {
                     .plannerSecondaryButton()
                     .controlSize(.small)
                 }
+
+                Button {
+                    undoLastPoint()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 18, height: 18)
+                }
+                .plannerSecondaryButton()
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .disabled(!canUndo || isGenerating)
+                .accessibilityLabel("Undo")
             }
 
             Text(footnoteText)
@@ -956,17 +972,18 @@ struct RoutePlannerSheetView: View {
                 .plannerPrimaryButton()
                 .disabled(isGenerating)
 
-                areaButton
-                    .disabled(isGenerating)
-
                 Button {
-                    undoLastPoint()
+                    startSketching(.route)
                 } label: {
-                    PlannerIcon(systemName: "arrow.uturn.backward")
+                    PlannerIcon(systemName: "scribble.variable")
                 }
                 .plannerCircleButton()
-                .disabled(!canUndo || isGenerating)
-                .accessibilityLabel("Undo")
+                .disabled(isGenerating)
+                .accessibilityLabel("Sketch a route")
+                .accessibilityHint("Draw a rough line on the map and it becomes a route on walking paths.")
+
+                areaButton
+                    .disabled(isGenerating)
 
                 moreMenu
                     .disabled(isGenerating)
@@ -974,16 +991,16 @@ struct RoutePlannerSheetView: View {
         }
     }
 
-    private var drawingPanel: some View {
+    private func sketchPanel(for mode: SketchMode) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "lasso")
+                Image(systemName: mode == .route ? "scribble.variable" : "lasso")
                     .font(.title2.weight(.semibold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(mode == .route ? Color.blue : Color.green)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Draw Your Running Area")
+                    Text(mode == .route ? "Sketch Your Route" : "Draw Your Running Area")
                         .font(.headline)
-                    Text("Drag one finger around where you want to run, then lift it to finish.")
+                    Text(sketchInstructions(for: mode))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -998,7 +1015,7 @@ struct RoutePlannerSheetView: View {
             }
 
             Button {
-                stopDrawingArea()
+                stopSketching()
             } label: {
                 Text("Cancel")
                     .font(.body.weight(.semibold))
@@ -1006,6 +1023,16 @@ struct RoutePlannerSheetView: View {
             }
             .plannerSecondaryButton()
             .controlSize(.large)
+        }
+    }
+
+    private func sketchInstructions(for mode: SketchMode) -> String {
+        switch mode {
+        case .area:
+            return "Drag one finger around where you want to run, then lift it to finish."
+        case .route:
+            let base = "Draw roughly where you want to run with one finger. When you lift it, the line becomes a route on walking paths. End where you started for a loop."
+            return draftWaypoints.isEmpty ? base : base + " It replaces your current points."
         }
     }
 
@@ -1113,9 +1140,9 @@ struct RoutePlannerSheetView: View {
         }
         if draftWaypoints.isEmpty {
             if runArea != nil {
-                return "Generate a route around your green area, or tap the map to set a start."
+                return "Generate a route around your green area, sketch a rough line, or tap the map to set a start."
             }
-            return "Tap the map to set a start, or generate a route for a set distance. The lasso marks where you want to run."
+            return "Tap the map to set a start, sketch a rough line with the pen, or generate a route for a set distance. The lasso marks where you want to run."
         }
         if draftWaypoints.count == 1 {
             return "Tap the map to add the next point. Routes follow walking roads and paths."
@@ -1258,18 +1285,53 @@ struct RoutePlannerSheetView: View {
     }
 
     private func startDrawingArea(reopenGenerator: Bool) {
-        clearGenerationNotes()
         reopenGeneratorAfterDrawing = reopenGenerator
-        isDrawingArea = true
+        startSketching(.area)
     }
 
-    private func stopDrawingArea() {
-        isDrawingArea = false
+    private func startSketching(_ mode: SketchMode) {
+        clearGenerationNotes()
+        if mode == .route {
+            reopenGeneratorAfterDrawing = false
+        }
+        sketchMode = mode
+    }
+
+    private func stopSketching() {
+        sketchMode = nil
         generationError = nil
         if reopenGeneratorAfterDrawing {
             reopenGeneratorAfterDrawing = false
             showingGenerator = true
         }
+    }
+
+    private func sketchFinished(_ line: [CLLocationCoordinate2D]) {
+        switch sketchMode {
+        case .area:
+            areaDrawn(line)
+        case .route:
+            routeSketched(line)
+        case nil:
+            break
+        }
+    }
+
+    /// Turns a rough line into route points; directions between them follow real paths.
+    private func routeSketched(_ line: [CLLocationCoordinate2D]) {
+        guard let points = RouteSketch.waypoints(from: line) else {
+            generationError = "That line is too short. Draw roughly the whole way you want to run."
+            return
+        }
+        generationTask?.cancel()
+        isGenerating = false
+        storeUndoState(draftWaypoints)
+        lastGeneration = nil
+        draftWaypoints = points
+        sketchMode = nil
+        generationError = nil
+        generationMessage = "Your sketch now follows walking paths. Drag a point to fix any part, or sketch again."
+        fitRequest += 1
     }
 
     private func areaDrawn(_ outline: [CLLocationCoordinate2D]) {
@@ -1279,7 +1341,7 @@ struct RoutePlannerSheetView: View {
         }
         area = outline
         Self.saveArea(outline)
-        isDrawingArea = false
+        sketchMode = nil
         generationError = nil
         if reopenGeneratorAfterDrawing {
             reopenGeneratorAfterDrawing = false
@@ -1529,6 +1591,14 @@ private extension View {
 }
 
 // MARK: - Generator sheet
+
+/// What a finger drawn on the planner's map makes.
+enum SketchMode: Equatable {
+    /// An outline of where generated routes should stay.
+    case area
+    /// A rough line that becomes route points.
+    case route
+}
 
 struct RouteGenerationSettings: Equatable {
     var shape: RouteGenerationShape
