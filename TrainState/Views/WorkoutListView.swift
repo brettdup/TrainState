@@ -1880,6 +1880,66 @@ private struct HistoryNumberColumn: View {
     }
 }
 
+/// A circle split into equal slices, one per workout, each in that workout's colour.
+private struct HistoryDaySplitFill: View {
+    let colors: [Color]
+
+    var body: some View {
+        let count = max(colors.count, 1)
+        ZStack {
+            ForEach(Array(colors.enumerated()), id: \.offset) { index, color in
+                HistoryDaySlice(
+                    start: Double(index) / Double(count),
+                    end: Double(index + 1) / Double(count)
+                )
+                .fill(color)
+            }
+            if count > 1 {
+                ForEach(0..<count, id: \.self) { index in
+                    HistoryDaySliceEdge(fraction: Double(index) / Double(count))
+                        .stroke(Color(.secondarySystemGroupedBackground), lineWidth: 1.5)
+                }
+            }
+        }
+        .clipShape(Circle())
+    }
+}
+
+private struct HistoryDaySlice: Shape {
+    let start: Double
+    let end: Double
+
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = min(rect.width, rect.height) / 2
+        var path = Path()
+        path.move(to: center)
+        path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: .degrees(start * 360 - 90),
+            endAngle: .degrees(end * 360 - 90),
+            clockwise: false
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct HistoryDaySliceEdge: Shape {
+    let fraction: Double
+
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = min(rect.width, rect.height) / 2
+        let angle = (fraction * 360 - 90) * .pi / 180
+        var path = Path()
+        path.move(to: center)
+        path.addLine(to: CGPoint(x: center.x + cos(angle) * radius, y: center.y + sin(angle) * radius))
+        return path
+    }
+}
+
 private struct HistoryDayCircle: View {
     let day: Date
     let workouts: [Workout]
@@ -1890,7 +1950,13 @@ private struct HistoryDayCircle: View {
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
-                if let first = workouts.first {
+                if workouts.count > 1 {
+                    HistoryDaySplitFill(colors: workouts.map(\.primaryWorkoutTintColor))
+                    Text("\(workouts.count)")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
+                } else if let first = workouts.first {
                     Circle()
                         .fill(first.primaryWorkoutTintColor)
                     Image(systemName: "checkmark")
@@ -1916,6 +1982,6 @@ private struct HistoryDayCircle: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(day.formatted(.dateTime.weekday(.wide)))
-        .accessibilityValue(workouts.isEmpty ? "No workout" : "\(workouts.count) \(workouts.count == 1 ? "workout" : "workouts")")
+        .accessibilityValue(workouts.isEmpty ? "No workout" : (workouts.count == 1 ? "1 workout" : "\(workouts.count) workouts"))
     }
 }
