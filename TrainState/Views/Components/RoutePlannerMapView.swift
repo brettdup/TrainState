@@ -25,9 +25,17 @@ struct RoutePlannerMapView: UIViewRepresentable {
     var displayMode: RouteMapDisplayMode = .standard
     /// Change this value to zoom the map to the whole route.
     var fitRequest: Int = 0
+    /// The outline of the area generated routes should stay in, shaded on the map.
+    var area: [CLLocationCoordinate2D] = []
+    /// While true, dragging a finger draws a new area instead of moving the map.
+    var isDrawingArea: Bool = false
+    /// Change this value to follow the user's location again.
+    var recenterRequest: Int = 0
     var onWaypointsWillChange: (([CLLocation]) -> Void)?
     var onWaypointTapped: ((Int) -> Void)?
     var onUserLocationChange: ((CLLocation) -> Void)?
+    /// Called with the outline when the user lifts their finger after drawing an area.
+    var onAreaDrawn: (([CLLocationCoordinate2D]) -> Void)?
 
     func makeUIView(context: Context) -> MKMapView {
         let mapView = MKMapView()
@@ -47,6 +55,13 @@ struct RoutePlannerMapView: UIViewRepresentable {
         pointDragGesture.maximumNumberOfTouches = 1
         pointDragGesture.cancelsTouchesInView = false
         mapView.addGestureRecognizer(pointDragGesture)
+        let areaDrawGesture = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleAreaDraw(_:)))
+        areaDrawGesture.delegate = context.coordinator
+        areaDrawGesture.minimumNumberOfTouches = 1
+        areaDrawGesture.maximumNumberOfTouches = 1
+        areaDrawGesture.isEnabled = false
+        mapView.addGestureRecognizer(areaDrawGesture)
+        context.coordinator.areaDrawGesture = areaDrawGesture
         context.coordinator.requestLocationAccess(for: mapView)
 
         return mapView
@@ -55,6 +70,9 @@ struct RoutePlannerMapView: UIViewRepresentable {
     func updateUIView(_ mapView: MKMapView, context: Context) {
         context.coordinator.parent = self
         mapView.mapType = displayMode.mapType
+        context.coordinator.syncDrawingMode(on: mapView)
+        context.coordinator.syncArea(on: mapView)
+        context.coordinator.recenterIfRequested(on: mapView)
         context.coordinator.syncRoute(on: mapView)
     }
 
@@ -76,6 +94,17 @@ struct RoutePlannerMapView: UIViewRepresentable {
         private var directionsTask: Task<Void, Never>?
         private var draggedWaypointIndex: Int?
         private var lastReportedUserLocation: CLLocation?
+        fileprivate weak var areaDrawGesture: UIPanGestureRecognizer?
+        private var isDrawingArea = false
+        private var sketchCoordinates: [CLLocationCoordinate2D] = []
+        private var lastSketchPoint: CGPoint?
+        private var sketchOverlay: AreaSketchPolyline?
+        private var renderedAreaSignature = ""
+        private var lastRecenterRequest = 0
+
+        /// Points closer together than this, on screen, are skipped while drawing an area.
+        private let sketchSpacing: CGFloat = 8
+        private let maximumSketchPoints = 240
 
         /// Taps this close to the drawn route add a point between the two points it joins.
         private let routeLineHitRadius: CGFloat = 22
@@ -85,6 +114,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
         init(parent: RoutePlannerMapView) {
             self.parent = parent
             self.lastFitRequest = parent.fitRequest
+            self.lastRecenterRequest = parent.recenterRequest
             super.init()
             locationManager.delegate = self
             locationManager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
@@ -111,7 +141,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
         // MARK: - Gestures
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard let mapView = gesture.view as? MKMapView else { return }
+            guard !isDrawingArea, let mapView = gesture.view as? MKMapView else { return }
             let point = gesture.location(in: mapView)
 
             if let index = nearestWaypointIndex(to: point, in: mapView) {
@@ -131,7 +161,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
         }
 
         @objc func handlePointDrag(_ gesture: UIPanGestureRecognizer) {
-            guard let mapView = gesture.view as? MKMapView else { return }
+            guard !isDrawingArea, let mapView = gesture.view as? MKMapView else { return }
             let point = gesture.location(in: mapView)
 
             switch gesture.state {
@@ -174,6 +204,106 @@ struct RoutePlannerMapView: UIViewRepresentable {
                 parent.waypoints = updated
                 // Redraw the markers even if the point landed back where it started.
                 waypointSignature = ""
+            default:
+                break
+            }
+        }
+
+        // MARK: - Run area
+
+        /// Switches between moving the map and drawing an area with one finger.
+        func syncDrawingMode(on mapView: MKMapView) {
+            let shouldDraw = parent.isDrawingArea
+            guard shouldDraw != isDrawingArea else { return }
+            isDrawingArea = shouldDraw
+
+            areaDrawGesture?.isEnabled = shouldDraw
+            mapView.isScrollEnabled = !shouldDraw
+            mapView.isZoomEnabled = !shouldDraw
+            mapView.isRotateEnabled = !shouldDraw
+            mapView.isPitchEnabled = !shouldDraw
+            if shouldDraw {
+                mapView.userTrackingMode = .none
+                draggedWaypointIndex = nil
+            } else {
+                clearSketch(on: mapView)
+            }
+        }
+
+        @objc func handleAreaDraw(_ gesture: UIPanGestureRecognizer) {
+            guard isDrawingArea, let mapView = gesture.view as? MKMapView else { return }
+            let point = gesture.location(in: mapView)
+
+            switch gesture.state {
+            case .began:
+                clearSketch(on: mapView)
+                addSketchPoint(point, on: mapView)
+            case .changed:
+                guard sketchCoordinates.count < maximumSketchPoints else { return }
+                if let lastSketchPoint, hypot(point.x - lastSketchPoint.x, point.y - lastSketchPoint.y) < sketchSpacing {
+                    return
+                }
+                addSketchPoint(point, on: mapView)
+            case .ended:
+                addSketchPoint(point, on: mapView)
+                let outline = sketchCoordinates
+                clearSketch(on: mapView)
+                parent.onAreaDrawn?(outline)
+            case .cancelled, .failed:
+                clearSketch(on: mapView)
+            default:
+                break
+            }
+        }
+
+        private func addSketchPoint(_ point: CGPoint, on mapView: MKMapView) {
+            lastSketchPoint = point
+            sketchCoordinates.append(mapView.convert(point, toCoordinateFrom: mapView))
+
+            if let sketchOverlay {
+                mapView.removeOverlay(sketchOverlay)
+            }
+            guard sketchCoordinates.count > 1 else {
+                sketchOverlay = nil
+                return
+            }
+            let overlay = AreaSketchPolyline(coordinates: sketchCoordinates, count: sketchCoordinates.count)
+            mapView.addOverlay(overlay)
+            sketchOverlay = overlay
+        }
+
+        private func clearSketch(on mapView: MKMapView) {
+            if let sketchOverlay {
+                mapView.removeOverlay(sketchOverlay)
+            }
+            sketchOverlay = nil
+            sketchCoordinates = []
+            lastSketchPoint = nil
+        }
+
+        /// Shades the area the routes should stay in, under the route line.
+        func syncArea(on mapView: MKMapView) {
+            let coordinates = parent.area
+            let signature = coordinates.isEmpty
+                ? "none"
+                : coordinates.map { WalkingRouteService.coordinateKey($0) }.joined(separator: "|")
+            guard signature != renderedAreaSignature else { return }
+            renderedAreaSignature = signature
+
+            mapView.removeOverlays(mapView.overlays.filter { $0 is RunAreaPolygon })
+            guard coordinates.count > 2 else { return }
+            let polygon = RunAreaPolygon(coordinates: coordinates, count: coordinates.count)
+            mapView.insertOverlay(polygon, at: 0)
+        }
+
+        func recenterIfRequested(on mapView: MKMapView) {
+            guard parent.recenterRequest != lastRecenterRequest else { return }
+            lastRecenterRequest = parent.recenterRequest
+            switch locationManager.authorizationStatus {
+            case .notDetermined:
+                locationManager.requestWhenInUseAuthorization()
+            case .authorizedAlways, .authorizedWhenInUse:
+                mapView.setUserTrackingMode(.follow, animated: true)
             default:
                 break
             }
@@ -269,12 +399,13 @@ struct RoutePlannerMapView: UIViewRepresentable {
             guard renderedRouteSignature != signature else { return }
 
             renderedRouteSignature = signature
-            mapView.removeOverlays(mapView.overlays)
+            // Leave the run area and any area being drawn in place.
+            mapView.removeOverlays(mapView.overlays.filter { $0 is PlannedRoutePolyline })
             guard route.count > 1 else { return }
 
             let coordinates = route.map(\.coordinate)
-            let polyline = MKPolyline(coordinates: coordinates, count: coordinates.count)
-            mapView.addOverlay(polyline)
+            let polyline = PlannedRoutePolyline(coordinates: coordinates, count: coordinates.count)
+            mapView.addOverlay(polyline, level: .aboveRoads)
         }
 
         // MARK: - Markers
@@ -378,7 +509,7 @@ struct RoutePlannerMapView: UIViewRepresentable {
         }
 
         private func fitRoute(on mapView: MKMapView, animated: Bool) {
-            let coordinates = (parent.resolvedRoute + parent.waypoints).map(\.coordinate)
+            let coordinates = (parent.resolvedRoute + parent.waypoints).map(\.coordinate) + parent.area
             guard coordinates.count > 1 else { return }
 
             let rect = MKPolyline(coordinates: coordinates, count: coordinates.count).boundingMapRect
@@ -429,6 +560,24 @@ struct RoutePlannerMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let area = overlay as? RunAreaPolygon {
+                let renderer = MKPolygonRenderer(polygon: area)
+                renderer.fillColor = UIColor.systemGreen.withAlphaComponent(0.12)
+                renderer.strokeColor = UIColor.systemGreen.withAlphaComponent(0.85)
+                renderer.lineWidth = 2
+                renderer.lineDashPattern = [6, 4]
+                return renderer
+            }
+
+            if let sketch = overlay as? AreaSketchPolyline {
+                let renderer = MKPolylineRenderer(polyline: sketch)
+                renderer.strokeColor = UIColor.systemGreen
+                renderer.lineWidth = 3
+                renderer.lineJoin = .round
+                renderer.lineCap = .round
+                return renderer
+            }
+
             guard let polyline = overlay as? MKPolyline else {
                 return MKOverlayRenderer(overlay: overlay)
             }
@@ -477,12 +626,17 @@ struct RoutePlannerMapView: UIViewRepresentable {
         // MARK: - UIGestureRecognizerDelegate
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === areaDrawGesture {
+                return isDrawingArea
+            }
+
             guard let panGesture = gestureRecognizer as? UIPanGestureRecognizer,
                   let mapView = gestureRecognizer.view as? MKMapView else {
                 return true
             }
 
-            guard panGesture.numberOfTouches <= 1,
+            guard !isDrawingArea,
+                  panGesture.numberOfTouches <= 1,
                   nearestWaypointIndex(to: panGesture.location(in: mapView), in: mapView) != nil else {
                 return false
             }
@@ -493,6 +647,9 @@ struct RoutePlannerMapView: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === areaDrawGesture || otherGestureRecognizer === areaDrawGesture {
+                return false
+            }
             guard gestureRecognizer is UIPanGestureRecognizer else { return true }
             return draggedWaypointIndex == nil
         }
@@ -510,6 +667,13 @@ struct RoutePlannerMapView: UIViewRepresentable {
         }
     }
 }
+
+/// The walking route, kept apart from the area overlays so redrawing one leaves the others.
+private final class PlannedRoutePolyline: MKPolyline {}
+/// The line under the finger while an area is being drawn.
+private final class AreaSketchPolyline: MKPolyline {}
+/// The area generated routes stay in.
+private final class RunAreaPolygon: MKPolygon {}
 
 private final class RouteWaypointAnnotation: NSObject, MKAnnotation {
     enum Kind {
@@ -572,6 +736,10 @@ struct RoutePlannerSheetView: View {
     @State private var isGenerating = false
     @State private var generationMessage: String?
     @State private var generationError: String?
+    @State private var area: [CLLocationCoordinate2D]
+    @State private var isDrawingArea = false
+    @State private var reopenGeneratorAfterDrawing = false
+    @State private var recenterRequest = 0
 
     let tintColor: Color
     let suggestedDistanceKilometers: Double?
@@ -593,6 +761,8 @@ struct RoutePlannerSheetView: View {
         _draftWaypoints = State(initialValue: initialWaypoints)
         _resolvedRoute = State(initialValue: route)
         _status = State(initialValue: route.count > 1 && initialWaypoints.count > 1 ? .ready(straightLegs: 0) : .idle)
+        // The last area drawn is kept, since people tend to run in the same places.
+        _area = State(initialValue: Self.loadSavedArea())
         self.tintColor = tintColor
         self.suggestedDistanceKilometers = suggestedDistanceKilometers
         self.onSave = onSave
@@ -609,11 +779,20 @@ struct RoutePlannerSheetView: View {
                     status: $status,
                     displayMode: displayMode,
                     fitRequest: fitRequest,
+                    area: area,
+                    isDrawingArea: isDrawingArea,
+                    recenterRequest: recenterRequest,
                     onWaypointsWillChange: storeUndoState,
                     onWaypointTapped: { waypointPendingRemoval = $0 },
-                    onUserLocationChange: { currentLocation = $0 }
+                    onUserLocationChange: { currentLocation = $0 },
+                    onAreaDrawn: areaDrawn
                 )
                 .ignoresSafeArea(edges: .bottom)
+                .overlay(alignment: .bottomTrailing) {
+                    if !isDrawingArea {
+                        mapControls
+                    }
+                }
             }
             .navigationTitle("Plan Route")
             .navigationBarTitleDisplayMode(.inline)
@@ -629,7 +808,7 @@ struct RoutePlannerSheetView: View {
                         onSave(routeToSave, draftWaypoints)
                         dismiss()
                     }
-                    .disabled(!canUseRoute)
+                    .disabled(!canUseRoute || isDrawingArea)
                 }
             }
             .sheet(isPresented: $showingGenerator) {
@@ -637,8 +816,12 @@ struct RoutePlannerSheetView: View {
                     pointCount: draftWaypoints.count,
                     startAndFinishAreApart: startAndFinishAreApart,
                     hasCurrentLocation: currentLocation != nil,
+                    hasArea: runArea != nil,
                     suggestedDistanceKilometers: suggestedDistanceKilometers,
-                    tintColor: tintColor
+                    tintColor: tintColor,
+                    onDrawArea: {
+                        startDrawingArea(reopenGenerator: true)
+                    }
                 ) { settings in
                     generateRoute(settings)
                 }
@@ -660,18 +843,84 @@ struct RoutePlannerSheetView: View {
             .onDisappear {
                 generationTask?.cancel()
             }
+            .animation(.default, value: isDrawingArea)
         }
     }
 
+    @ViewBuilder
     private var plannerToolbar: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Picker("Map Style", selection: $displayMode) {
-                ForEach(RouteMapDisplayMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
+        if isDrawingArea {
+            drawingBanner
+        } else {
+            editingToolbar
+        }
+    }
 
+    private var drawingBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "lasso")
+                    .font(.title3)
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Draw around where you want to run")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Drag one finger around the area and lift it to finish.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button("Cancel") {
+                    stopDrawingArea()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if let generationError {
+                Text(generationError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial)
+    }
+
+    private var mapControls: some View {
+        VStack(spacing: 0) {
+            Button {
+                displayMode = displayMode == .standard ? .satellite : .standard
+            } label: {
+                Image(systemName: displayMode == .standard ? "globe.europe.africa" : "map")
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel(displayMode == .standard ? "Show satellite map" : "Show standard map")
+
+            Divider()
+                .frame(width: 44)
+
+            Button {
+                recenterRequest += 1
+            } label: {
+                Image(systemName: "location")
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Show my location")
+        }
+        .font(.body.weight(.medium))
+        .foregroundStyle(tintColor)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+        .padding(.trailing, 12)
+        .padding(.bottom, 28)
+    }
+
+    private var editingToolbar: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Label(routeSummaryText, systemImage: "point.topleft.down.curvedto.point.bottomright.up")
                     .font(.subheadline.weight(.semibold))
@@ -717,28 +966,33 @@ struct RoutePlannerSheetView: View {
                 .accessibilityLabel("Clear route")
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    showingGenerator = true
-                } label: {
-                    Label("Generate", systemImage: "wand.and.stars")
-                }
-                .disabled(isGenerating)
-
-                if let lastGeneration {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
                     Button {
-                        var next = lastGeneration
-                        next.variation += 1
-                        generateRoute(next)
+                        showingGenerator = true
                     } label: {
-                        Label("Try Another", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Generate", systemImage: "wand.and.stars")
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(isGenerating)
-                }
 
-                Spacer(minLength: 0)
+                    areaButton
+                        .buttonStyle(.bordered)
+                        .disabled(isGenerating)
+
+                    if let lastGeneration {
+                        Button {
+                            var next = lastGeneration
+                            next.variation += 1
+                            generateRoute(next)
+                        } label: {
+                            Label("Try Another", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isGenerating)
+                    }
+                }
             }
-            .buttonStyle(.bordered)
             .controlSize(.small)
             .font(.subheadline)
             .labelStyle(.titleAndIcon)
@@ -795,7 +1049,43 @@ struct RoutePlannerSheetView: View {
         if let generationMessage {
             return generationMessage
         }
-        return "Tap the map to add points, or tap the route line to add one in between. Drag a marker to move it, or tap it to remove it. The loop button returns the route to its start. Routes follow walking roads and paths."
+        if draftWaypoints.isEmpty {
+            if runArea != nil {
+                return "Tap Generate for a route that stays in your green area, or tap the map to set a start."
+            }
+            return "Tap the map to set a start, or tap Generate for a route of a set distance. Area lets you mark where you want to run."
+        }
+        if draftWaypoints.count == 1 {
+            return "Tap the map to add the next point. Routes follow walking roads and paths."
+        }
+        return "Tap the route to add a point in between. Drag a marker to move it, or tap it to remove it."
+    }
+
+    @ViewBuilder
+    private var areaButton: some View {
+        if area.isEmpty {
+            Button {
+                startDrawingArea(reopenGenerator: false)
+            } label: {
+                Label("Area", systemImage: "lasso")
+            }
+        } else {
+            Menu {
+                Button {
+                    startDrawingArea(reopenGenerator: false)
+                } label: {
+                    Label("Redraw Area", systemImage: "lasso")
+                }
+                Button(role: .destructive) {
+                    removeArea()
+                } label: {
+                    Label("Remove Area", systemImage: "trash")
+                }
+            } label: {
+                Label("Area", systemImage: "checkmark.circle.fill")
+            }
+            .accessibilityHint("An area is set. Opens options to redraw or remove it.")
+        }
     }
 
     private var routeIsReady: Bool {
@@ -895,14 +1185,94 @@ struct RoutePlannerSheetView: View {
         return kind.name(index: index)
     }
 
+    // MARK: - Run area
+
+    private var runArea: RunArea? {
+        RunArea(coordinates: area)
+    }
+
+    private func startDrawingArea(reopenGenerator: Bool) {
+        clearGenerationNotes()
+        reopenGeneratorAfterDrawing = reopenGenerator
+        isDrawingArea = true
+    }
+
+    private func stopDrawingArea() {
+        isDrawingArea = false
+        generationError = nil
+        if reopenGeneratorAfterDrawing {
+            reopenGeneratorAfterDrawing = false
+            showingGenerator = true
+        }
+    }
+
+    private func areaDrawn(_ outline: [CLLocationCoordinate2D]) {
+        guard RunArea(coordinates: outline) != nil else {
+            generationError = "That area is too small. Draw a bigger loop around where you want to run."
+            return
+        }
+        area = outline
+        Self.saveArea(outline)
+        isDrawingArea = false
+        generationError = nil
+        if reopenGeneratorAfterDrawing {
+            reopenGeneratorAfterDrawing = false
+            showingGenerator = true
+        } else {
+            generationMessage = "Area set. Tap Generate for a route that stays inside it."
+        }
+    }
+
+    private func removeArea() {
+        area = []
+        Self.saveArea([])
+        clearGenerationNotes()
+    }
+
+    private static let savedAreaKey = "routePlannerSavedArea"
+
+    private static func loadSavedArea() -> [CLLocationCoordinate2D] {
+        guard let saved = UserDefaults.standard.string(forKey: savedAreaKey), !saved.isEmpty else { return [] }
+        let coordinates = saved.split(separator: ";").compactMap { pair -> CLLocationCoordinate2D? in
+            let parts = pair.split(separator: ",")
+            guard parts.count == 2,
+                  let latitude = Double(parts[0]),
+                  let longitude = Double(parts[1]) else { return nil }
+            return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        }
+        return RunArea(coordinates: coordinates) == nil ? [] : coordinates
+    }
+
+    private static func saveArea(_ coordinates: [CLLocationCoordinate2D]) {
+        let value = coordinates
+            .map { String(format: "%.6f,%.6f", $0.latitude, $0.longitude) }
+            .joined(separator: ";")
+        UserDefaults.standard.set(value, forKey: savedAreaKey)
+    }
+
     // MARK: - Generating
 
     private func generateRoute(_ settings: RouteGenerationSettings) {
+        let stayArea = settings.staysInArea ? runArea : nil
+        if settings.staysInArea, stayArea == nil {
+            generationError = "Draw an area first, or turn off Stay Inside My Area."
+            return
+        }
+
         let start: CLLocation?
         let finish: CLLocation?
         switch settings.shape {
         case .loop:
-            start = draftWaypoints.first ?? currentLocation
+            if let first = draftWaypoints.first {
+                start = first
+            } else if let currentLocation, stayArea?.contains(currentLocation.coordinate) ?? true {
+                start = currentLocation
+            } else if let stayArea {
+                // You're not in the area right now, so start the loop in the middle of it.
+                start = CLLocation(latitude: stayArea.interiorPoint.latitude, longitude: stayArea.interiorPoint.longitude)
+            } else {
+                start = nil
+            }
             finish = nil
         case .startToFinish:
             start = draftWaypoints.first
@@ -930,7 +1300,8 @@ struct RoutePlannerSheetView: View {
             start: start,
             finish: finish,
             targetMeters: settings.distanceKilometers * 1000,
-            variation: settings.variation
+            variation: settings.variation,
+            area: stayArea
         )
 
         generationTask = Task {
@@ -968,7 +1339,18 @@ struct RoutePlannerSheetView: View {
             return "The shortest walking route from start to finish is \(actual) km, which is already longer than \(target) km."
         }
         let kind = shape == .loop || generated.waypoints.isClosedLoop ? "Loop" : "Route"
-        return "\(kind) of \(actual) km for your \(target) km target. Try Another heads out a different way, and you can still drag points to adjust it."
+        var parts: [String]
+        if generated.laps > 1 {
+            parts = ["Your area fits a loop of about \(actual) km, so run it \(generated.laps) times for your \(target) km."]
+        } else {
+            parts = ["\(kind) of \(actual) km for your \(target) km target."]
+        }
+        if let outside = generated.fractionOutsideArea, outside > 0.05 {
+            let percent = Int((outside * 100).rounded())
+            parts.append("About \(percent)% of it leaves your area, because there aren't enough paths inside it.")
+        }
+        parts.append("Try Another heads out a different way.")
+        return parts.joined(separator: " ")
     }
 }
 
@@ -978,6 +1360,7 @@ struct RouteGenerationSettings: Equatable {
     var shape: RouteGenerationShape
     var distanceKilometers: Double
     var variation: Int = 0
+    var staysInArea: Bool = false
 }
 
 private struct RouteGeneratorSheet: View {
@@ -985,25 +1368,33 @@ private struct RouteGeneratorSheet: View {
     @AppStorage("routeGeneratorDistanceKilometers") private var savedDistanceKilometers = 5.0
     @State private var shape: RouteGenerationShape
     @State private var distanceKilometers: Double
+    @State private var staysInArea: Bool
 
     let pointCount: Int
     let hasCurrentLocation: Bool
+    let hasArea: Bool
     let tintColor: Color
+    let onDrawArea: () -> Void
     let onGenerate: (RouteGenerationSettings) -> Void
 
     init(
         pointCount: Int,
         startAndFinishAreApart: Bool,
         hasCurrentLocation: Bool,
+        hasArea: Bool,
         suggestedDistanceKilometers: Double?,
         tintColor: Color,
+        onDrawArea: @escaping () -> Void,
         onGenerate: @escaping (RouteGenerationSettings) -> Void
     ) {
         self.pointCount = pointCount
         self.hasCurrentLocation = hasCurrentLocation
+        self.hasArea = hasArea
         self.tintColor = tintColor
+        self.onDrawArea = onDrawArea
         self.onGenerate = onGenerate
         _shape = State(initialValue: startAndFinishAreApart ? .startToFinish : .loop)
+        _staysInArea = State(initialValue: hasArea)
         let saved = UserDefaults.standard.object(forKey: "routeGeneratorDistanceKilometers") as? Double
         let initialDistance = suggestedDistanceKilometers.flatMap { $0 > 0 ? $0 : nil } ?? saved ?? 5
         _distanceKilometers = State(initialValue: Self.clamped(initialDistance))
@@ -1044,6 +1435,23 @@ private struct RouteGeneratorSheet: View {
                         step: 0.5
                     )
                 }
+
+                Section {
+                    if hasArea {
+                        Toggle("Stay Inside My Area", isOn: $staysInArea)
+                    } else {
+                        Button {
+                            dismiss()
+                            onDrawArea()
+                        } label: {
+                            Label("Draw an Area to Stay In", systemImage: "lasso")
+                        }
+                    }
+                } header: {
+                    Text("Area")
+                } footer: {
+                    Text(areaExplanation)
+                }
             }
             .navigationTitle("Generate Route")
             .navigationBarTitleDisplayMode(.inline)
@@ -1055,7 +1463,13 @@ private struct RouteGeneratorSheet: View {
                     Button("Generate") {
                         let distance = Self.clamped(distanceKilometers)
                         savedDistanceKilometers = distance
-                        onGenerate(RouteGenerationSettings(shape: shape, distanceKilometers: distance))
+                        onGenerate(
+                            RouteGenerationSettings(
+                                shape: shape,
+                                distanceKilometers: distance,
+                                staysInArea: hasArea && staysInArea
+                            )
+                        )
                         dismiss()
                     }
                     .disabled(!canGenerate)
@@ -1073,10 +1487,23 @@ private struct RouteGeneratorSheet: View {
         }
         switch shape {
         case .loop:
-            return pointCount > 0 || hasCurrentLocation
+            return pointCount > 0 || hasCurrentLocation || (hasArea && staysInArea)
         case .startToFinish:
             return pointCount > 1
         }
+    }
+
+    private var areaExplanation: String {
+        guard hasArea else {
+            return "Mark the streets or park you want to run in, and the route keeps to them."
+        }
+        guard staysInArea else {
+            return "The route can go anywhere."
+        }
+        if shape == .loop {
+            return "The route keeps to your green area. If the area is too small for the distance, you get a shorter loop to run more than once."
+        }
+        return "The detour keeps to your green area where it can. Your start and finish stay where you put them."
     }
 
     private var pointsExplanation: String {
@@ -1084,6 +1511,11 @@ private struct RouteGeneratorSheet: View {
         case .loop:
             if pointCount > 0 {
                 return "Starts and ends at your start point. Any other points on the map are replaced."
+            }
+            if hasArea, staysInArea {
+                return hasCurrentLocation
+                    ? "Starts and ends where you are if you're in your area, or in the middle of it if not."
+                    : "Starts and ends in the middle of your area."
             }
             if hasCurrentLocation {
                 return "Starts and ends at your current location."
