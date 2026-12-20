@@ -193,22 +193,30 @@ struct RoutePlannerMapView: UIViewRepresentable {
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard !isSketching, parent.allowsEditing, draggedWaypointIndex == nil, let mapView = gesture.view as? MKMapView else { return }
             let point = gesture.location(in: mapView)
-
-            if let index = waypointIndex(at: point, in: mapView) {
-                parent.onWaypointTapped?(index)
-                return
-            }
-
-            let coordinate = mapView.convert(point, toCoordinateFrom: mapView)
-            let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
             let waypoints = parent.waypoints
+            let isLoop = waypoints.isClosedLoop
+
+            let location: CLLocation
+            if let index = waypointIndex(at: point, in: mapView) {
+                let isEnd = waypoints.count < 2 || index == waypoints.count - 1 || (isLoop && index == 0)
+                if isEnd {
+                    // The finish (or a loop's start): offer to remove it, as before.
+                    parent.onWaypointTapped?(index)
+                    return
+                }
+                // An earlier point: the route carries on back to it, so it can run back over
+                // the same stretch. Tapping the start of a route that isn't a loop closes it.
+                location = waypoints[index]
+            } else {
+                // Anywhere else, the line included: the route carries on to there, even when
+                // that's back over part of the route already planned.
+                let coordinate = mapView.convert(point, toCoordinateFrom: mapView)
+                location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            }
 
             parent.onWaypointsWillChange?(waypoints)
             var updated = waypoints
-            if let leg = legIndex(forTapAt: point, in: mapView) {
-                // On the line: add a point between the two points it joins.
-                updated.insert(location, at: leg + 1)
-            } else if waypoints.isClosedLoop {
+            if isLoop {
                 // A loop carries on before it comes back to the start, so it stays a loop.
                 updated.insert(location, at: waypoints.count - 1)
             } else {
@@ -1743,7 +1751,7 @@ struct RoutePlannerSheetView: View {
         if draftWaypoints.count == 1 {
             return "Tap the map to add the next point, or draw on with the pen. Routes follow walking paths."
         }
-        return "Tap the map to carry on, or tap the line to add a point in between. Hold a point to drag it; it settles onto the nearest path. Tap a point to remove it."
+        return "Tap anywhere to carry on, even back along the route or on an earlier point. Hold a point to drag it; it settles onto the nearest path. Hold and let go to remove it, or tap the finish."
     }
 
     @ViewBuilder
