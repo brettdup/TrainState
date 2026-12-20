@@ -262,6 +262,7 @@ struct WorkoutListView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .listSectionSpacing(10)
             Section {
                 NativeSegmentTrack {
                     ForEach(availableFilters, id: \.self) { filter in
@@ -274,24 +275,9 @@ struct WorkoutListView: View {
                     }
                 }
                 .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
             }
-            if selectedFilter != .all {
-                Section {
-                    HStack(spacing: 8) {
-                        Image(systemName: "line.3.horizontal.decrease.circle.fill")
-                            .foregroundStyle(Color.accentColor)
-                        Text("Filtered by \(selectedFilter.title)")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Button("Clear") {
-                            selectedFilter = .all
-                        }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.borderless)
-                    }
-                }
-            }
+            .listSectionSpacing(10)
 
             if groupedVisibleWorkouts.isEmpty {
                 emptyWorkoutsSection
@@ -1840,12 +1826,6 @@ private struct HistoryWeekStats: View {
                     HistoryDayCircle(day: day, workouts: dayWorkouts(on: day))
                         .frame(maxWidth: .infinity)
                 }
-            }
-
-            if filter != .all {
-                Text("Showing \(filter.title) only")
-                    .font(.caption)
-                    .foregroundStyle(Color.accentColor)
             }
         }
     }
