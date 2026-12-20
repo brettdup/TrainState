@@ -31,6 +31,9 @@ struct RoutePlannerMapView: UIViewRepresentable {
     var isDrawingArea: Bool = false
     /// Change this value to follow the user's location again.
     var recenterRequest: Int = 0
+    /// Height of anything floating over the bottom of the map, so the Maps logo and a fitted
+    /// route stay clear of it.
+    var bottomObstruction: CGFloat = 0
     var onWaypointsWillChange: (([CLLocation]) -> Void)?
     var onWaypointTapped: ((Int) -> Void)?
     var onUserLocationChange: ((CLLocation) -> Void)?
@@ -70,6 +73,9 @@ struct RoutePlannerMapView: UIViewRepresentable {
     func updateUIView(_ mapView: MKMapView, context: Context) {
         context.coordinator.parent = self
         mapView.mapType = displayMode.mapType
+        if mapView.layoutMargins.bottom != bottomObstruction {
+            mapView.layoutMargins = UIEdgeInsets(top: 0, left: 8, bottom: bottomObstruction, right: 8)
+        }
         context.coordinator.syncDrawingMode(on: mapView)
         context.coordinator.syncArea(on: mapView)
         context.coordinator.recenterIfRequested(on: mapView)
@@ -512,12 +518,33 @@ struct RoutePlannerMapView: UIViewRepresentable {
             let coordinates = (parent.resolvedRoute + parent.waypoints).map(\.coordinate) + parent.area
             guard coordinates.count > 1 else { return }
 
-            let rect = MKPolyline(coordinates: coordinates, count: coordinates.count).boundingMapRect
-            var region = MKCoordinateRegion(rect)
-            region.span.latitudeDelta = max(region.span.latitudeDelta * 1.35, 0.004)
-            region.span.longitudeDelta = max(region.span.longitudeDelta * 1.35, 0.004)
+            var rect = MKPolyline(coordinates: coordinates, count: coordinates.count).boundingMapRect
+            // Don't zoom in further than about 500 m across.
+            let minimumSize = 500 * MKMapPointsPerMeterAtLatitude(coordinates[0].latitude)
+            rect = rect.insetBy(
+                dx: -max(0, (minimumSize - rect.size.width) / 2),
+                dy: -max(0, (minimumSize - rect.size.height) / 2)
+            )
+
+            let safeArea = mapView.safeAreaInsets
+            let padding = UIEdgeInsets(
+                top: safeArea.top + 40,
+                left: safeArea.left + 32,
+                bottom: safeArea.bottom + parent.bottomObstruction + 32,
+                right: safeArea.right + 64
+            )
             mapView.userTrackingMode = .none
-            mapView.setRegion(region, animated: animated)
+            let bounds = mapView.bounds.size
+            guard bounds.width > padding.left + padding.right + 80,
+                  bounds.height > padding.top + padding.bottom + 80 else {
+                // The map hasn't been laid out yet, so there's nothing to pad against.
+                var region = MKCoordinateRegion(rect)
+                region.span.latitudeDelta *= 1.35
+                region.span.longitudeDelta *= 1.35
+                mapView.setRegion(region, animated: animated)
+                return
+            }
+            mapView.setVisibleMapRect(rect, edgePadding: padding, animated: animated)
         }
 
         // MARK: - Location
@@ -740,6 +767,7 @@ struct RoutePlannerSheetView: View {
     @State private var isDrawingArea = false
     @State private var reopenGeneratorAfterDrawing = false
     @State private var recenterRequest = 0
+    @State private var panelHeight: CGFloat = 0
 
     let tintColor: Color
     let suggestedDistanceKilometers: Double?
@@ -770,9 +798,7 @@ struct RoutePlannerSheetView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                plannerToolbar
-
+            ZStack {
                 RoutePlannerMapView(
                     waypoints: $draftWaypoints,
                     resolvedRoute: $resolvedRoute,
@@ -782,17 +808,33 @@ struct RoutePlannerSheetView: View {
                     area: area,
                     isDrawingArea: isDrawingArea,
                     recenterRequest: recenterRequest,
+                    bottomObstruction: panelHeight + 8,
                     onWaypointsWillChange: storeUndoState,
                     onWaypointTapped: { waypointPendingRemoval = $0 },
                     onUserLocationChange: { currentLocation = $0 },
                     onAreaDrawn: areaDrawn
                 )
-                .ignoresSafeArea(edges: .bottom)
-                .overlay(alignment: .bottomTrailing) {
-                    if !isDrawingArea {
-                        mapControls
+                .ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    HStack {
+                        Spacer()
+                        if !isDrawingArea {
+                            mapControls
+                        }
                     }
+                    Spacer(minLength: 0)
+                    bottomPanel
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { height in
+                            panelHeight = height
+                        }
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
+                .glassEffectContainer(spacing: 12)
             }
             .navigationTitle("Plan Route")
             .navigationBarTitleDisplayMode(.inline)
@@ -808,6 +850,7 @@ struct RoutePlannerSheetView: View {
                         onSave(routeToSave, draftWaypoints)
                         dismiss()
                     }
+                    .fontWeight(.semibold)
                     .disabled(!canUseRoute || isDrawingArea)
                 }
             }
@@ -843,38 +886,108 @@ struct RoutePlannerSheetView: View {
             .onDisappear {
                 generationTask?.cancel()
             }
-            .animation(.default, value: isDrawingArea)
+            .animation(.snappy, value: isDrawingArea)
+            .animation(.snappy, value: lastGeneration != nil)
         }
+        .tint(tintColor)
     }
 
-    @ViewBuilder
-    private var plannerToolbar: some View {
-        if isDrawingArea {
-            drawingBanner
-        } else {
-            editingToolbar
+    // MARK: - Panels
+
+    /// A floating card over the bottom of the map, like the one in Apple Maps.
+    private var bottomPanel: some View {
+        Group {
+            if isDrawingArea {
+                drawingPanel
+            } else {
+                editingPanel
+            }
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .plannerPanelBackground()
     }
 
-    private var drawingBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Image(systemName: "lasso")
-                    .font(.title3)
-                    .foregroundStyle(.green)
+    private var editingPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Draw around where you want to run")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Drag one finger around the area and lift it to finish.")
-                        .font(.footnote)
+                    Text(distanceTitle)
+                        .font(.title2.weight(.bold))
+                        .fontDesign(.rounded)
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                    Text(routeDetailText)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
+
                 Spacer(minLength: 0)
-                Button("Cancel") {
-                    stopDrawingArea()
+
+                if status == .calculating || isGenerating {
+                    ProgressView()
+                } else if let lastGeneration {
+                    Button {
+                        var next = lastGeneration
+                        next.variation += 1
+                        generateRoute(next)
+                    } label: {
+                        Label("Try Another", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .plannerSecondaryButton()
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            }
+
+            Text(footnoteText)
+                .font(.footnote)
+                .foregroundStyle(generationError == nil ? Color.secondary : Color.red)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button {
+                    showingGenerator = true
+                } label: {
+                    Label("Generate Route", systemImage: "wand.and.stars")
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .plannerPrimaryButton()
+                .disabled(isGenerating)
+
+                areaButton
+                    .disabled(isGenerating)
+
+                Button {
+                    undoLastPoint()
+                } label: {
+                    PlannerIcon(systemName: "arrow.uturn.backward")
+                }
+                .plannerCircleButton()
+                .disabled(!canUndo || isGenerating)
+                .accessibilityLabel("Undo")
+
+                moreMenu
+                    .disabled(isGenerating)
+            }
+        }
+    }
+
+    private var drawingPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "lasso")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Draw Your Running Area")
+                        .font(.headline)
+                    Text("Drag one finger around where you want to run, then lift it to finish.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if let generationError {
@@ -883,130 +996,69 @@ struct RoutePlannerSheetView: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Button {
+                stopDrawingArea()
+            } label: {
+                Text("Cancel")
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .plannerSecondaryButton()
+            .controlSize(.large)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial)
     }
 
+    /// Map style and location, floating at the top right like Apple Maps.
     private var mapControls: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 10) {
             Button {
                 displayMode = displayMode == .standard ? .satellite : .standard
             } label: {
-                Image(systemName: displayMode == .standard ? "globe.europe.africa" : "map")
-                    .frame(width: 44, height: 44)
+                PlannerIcon(systemName: displayMode == .standard ? "globe.europe.africa" : "map")
             }
+            .plannerCircleButton()
             .accessibilityLabel(displayMode == .standard ? "Show satellite map" : "Show standard map")
-
-            Divider()
-                .frame(width: 44)
 
             Button {
                 recenterRequest += 1
             } label: {
-                Image(systemName: "location")
-                    .frame(width: 44, height: 44)
+                PlannerIcon(systemName: "location")
             }
+            .plannerCircleButton()
             .accessibilityLabel("Show my location")
         }
-        .font(.body.weight(.medium))
-        .foregroundStyle(tintColor)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
-        .padding(.trailing, 12)
-        .padding(.bottom, 28)
     }
 
-    private var editingToolbar: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Label(routeSummaryText, systemImage: "point.topleft.down.curvedto.point.bottomright.up")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-
-                if status == .calculating || isGenerating {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-
-                Spacer(minLength: 0)
-
-                Button {
-                    closeLoop()
-                } label: {
-                    Image(systemName: "arrow.triangle.capsulepath")
-                        .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!canCloseLoop || isGenerating)
-                .accessibilityLabel("Return to start")
-
-                Button {
-                    undoLastPoint()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!canUndo || isGenerating)
-                .accessibilityLabel("Undo last route edit")
-
-                Button(role: .destructive) {
-                    clearRoute()
-                } label: {
-                    Image(systemName: "trash")
-                        .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.bordered)
-                .disabled(draftWaypoints.isEmpty || isGenerating)
-                .accessibilityLabel("Clear route")
+    private var moreMenu: some View {
+        Menu {
+            Button {
+                closeLoop()
+            } label: {
+                Label("Return to Start", systemImage: "arrow.triangle.capsulepath")
             }
+            .disabled(!canCloseLoop)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    Button {
-                        showingGenerator = true
-                    } label: {
-                        Label("Generate", systemImage: "wand.and.stars")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(isGenerating)
-
-                    areaButton
-                        .buttonStyle(.bordered)
-                        .disabled(isGenerating)
-
-                    if let lastGeneration {
-                        Button {
-                            var next = lastGeneration
-                            next.variation += 1
-                            generateRoute(next)
-                        } label: {
-                            Label("Try Another", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isGenerating)
-                    }
-                }
+            Button {
+                fitRequest += 1
+            } label: {
+                Label("Show Whole Route", systemImage: "arrow.up.left.and.arrow.down.right")
             }
-            .controlSize(.small)
-            .font(.subheadline)
-            .labelStyle(.titleAndIcon)
-            .tint(tintColor)
+            .disabled(draftWaypoints.count < 2 && area.isEmpty)
 
-            Text(footnoteText)
-                .font(.footnote)
-                .foregroundStyle(generationError == nil ? Color.secondary : Color.red)
-                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+
+            Button(role: .destructive) {
+                clearRoute()
+            } label: {
+                Label("Clear Route", systemImage: "trash")
+            }
+            .disabled(draftWaypoints.isEmpty)
+        } label: {
+            PlannerIcon(systemName: "ellipsis")
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-        .background(.regularMaterial)
+        .plannerCircleButton()
+        .accessibilityLabel("More")
     }
 
     // MARK: - Route state
@@ -1019,23 +1071,33 @@ struct RoutePlannerSheetView: View {
         routeIsReady && !isGenerating
     }
 
-    private var routeSummaryText: String {
+    private var distanceTitle: String {
         if isGenerating {
-            return "Generating route..."
+            return "Generating…"
         }
         guard draftWaypoints.count > 1 else {
-            return "\(draftWaypoints.count) point\(draftWaypoints.count == 1 ? "" : "s")"
+            return "Plan a Route"
         }
-        guard resolvedRoute.count > 1 else {
-            return "Finding walking route..."
+        guard resolvedRoute.count > 1, routeIsReady else {
+            return "Finding Route…"
         }
-        guard routeIsReady else {
-            return "Updating route..."
-        }
+        return String(format: "%.2f km", routeToSave.routeDistanceKilometers)
+    }
 
-        let distance = routeToSave.routeDistanceKilometers
+    private var routeDetailText: String {
         let pointCount = draftWaypoints.isClosedLoop ? draftWaypoints.count - 1 : draftWaypoints.count
-        return "\(String(format: "%.2f", distance)) km · \(pointCount) points"
+        let points = pointCount == 1 ? "1 point" : "\(pointCount) points"
+        var parts: [String] = []
+        if pointCount > 0 {
+            parts.append(points)
+        }
+        if draftWaypoints.isClosedLoop {
+            parts.append("Loop")
+        }
+        if !area.isEmpty {
+            parts.append("Area set")
+        }
+        return parts.isEmpty ? "Walking paths and roads" : parts.joined(separator: " · ")
     }
 
     private var footnoteText: String {
@@ -1051,9 +1113,9 @@ struct RoutePlannerSheetView: View {
         }
         if draftWaypoints.isEmpty {
             if runArea != nil {
-                return "Tap Generate for a route that stays in your green area, or tap the map to set a start."
+                return "Generate a route around your green area, or tap the map to set a start."
             }
-            return "Tap the map to set a start, or tap Generate for a route of a set distance. Area lets you mark where you want to run."
+            return "Tap the map to set a start, or generate a route for a set distance. The lasso marks where you want to run."
         }
         if draftWaypoints.count == 1 {
             return "Tap the map to add the next point. Routes follow walking roads and paths."
@@ -1067,8 +1129,10 @@ struct RoutePlannerSheetView: View {
             Button {
                 startDrawingArea(reopenGenerator: false)
             } label: {
-                Label("Area", systemImage: "lasso")
+                PlannerIcon(systemName: "lasso")
             }
+            .plannerCircleButton()
+            .accessibilityLabel("Draw running area")
         } else {
             Menu {
                 Button {
@@ -1079,11 +1143,13 @@ struct RoutePlannerSheetView: View {
                 Button(role: .destructive) {
                     removeArea()
                 } label: {
-                    Label("Remove Area", systemImage: "trash")
+                    Label("Remove Area", systemImage: "xmark.circle")
                 }
             } label: {
-                Label("Area", systemImage: "checkmark.circle.fill")
+                PlannerIcon(systemName: "lasso")
             }
+            .plannerCircleButton(isActive: true)
+            .accessibilityLabel("Running area")
             .accessibilityHint("An area is set. Opens options to redraw or remove it.")
         }
     }
@@ -1347,10 +1413,118 @@ struct RoutePlannerSheetView: View {
         }
         if let outside = generated.fractionOutsideArea, outside > 0.05 {
             let percent = Int((outside * 100).rounded())
-            parts.append("About \(percent)% of it leaves your area, because there aren't enough paths inside it.")
+            parts.append("About \(percent)% of it is outside your area.")
         }
-        parts.append("Try Another heads out a different way.")
         return parts.joined(separator: " ")
+    }
+}
+
+// MARK: - Planner styling
+
+/// An icon sized the same in every round planner button.
+private struct PlannerIcon: View {
+    let systemName: String
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.body.weight(.semibold))
+            .frame(width: 22, height: 22)
+    }
+}
+
+private struct PlannerPanelBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        } else {
+            content
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .shadow(color: .black.opacity(0.15), radius: 16, y: 4)
+        }
+    }
+}
+
+private struct PlannerPrimaryButton: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+        } else {
+            content
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+        }
+    }
+}
+
+private struct PlannerSecondaryButton: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+        } else {
+            content
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+        }
+    }
+}
+
+/// A round icon button. `isActive` fills it in, as for an area that is switched on.
+private struct PlannerCircleButton: ViewModifier {
+    var isActive: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            if isActive {
+                content
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.large)
+                    .tint(.green)
+            } else {
+                content
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.large)
+            }
+        } else {
+            if isActive {
+                content
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.large)
+                    .tint(.green)
+            } else {
+                content
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.large)
+            }
+        }
+    }
+}
+
+private extension View {
+    func plannerPanelBackground() -> some View {
+        modifier(PlannerPanelBackground())
+    }
+
+    func plannerPrimaryButton() -> some View {
+        modifier(PlannerPrimaryButton())
+    }
+
+    func plannerSecondaryButton() -> some View {
+        modifier(PlannerSecondaryButton())
+    }
+
+    func plannerCircleButton(isActive: Bool = false) -> some View {
+        modifier(PlannerCircleButton(isActive: isActive))
     }
 }
 
@@ -1501,9 +1675,9 @@ private struct RouteGeneratorSheet: View {
             return "The route can go anywhere."
         }
         if shape == .loop {
-            return "The route keeps to your green area. If the area is too small for the distance, you get a shorter loop to run more than once."
+            return "The route goes around the inside of your green area, lap after lap if it needs to, and comes back to the start."
         }
-        return "The detour keeps to your green area where it can. Your start and finish stay where you put them."
+        return "The route goes around your green area, past the finish if it needs to, until it reaches the distance, then ends at your finish."
     }
 
     private var pointsExplanation: String {
@@ -1523,7 +1697,7 @@ private struct RouteGeneratorSheet: View {
             return "Tap the map to set a start point first."
         case .startToFinish:
             if pointCount > 1 {
-                return "Uses your first point as the start and your last point as the finish, and adds a detour to reach the distance. Points in between are replaced."
+                return "Uses your first point as the start and your last point as the finish. Points in between are replaced."
             }
             return "Tap the map to add a start and a finish first."
         }

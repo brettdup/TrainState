@@ -67,9 +67,21 @@ struct RouteGenerator {
     func generate(_ request: RouteGenerationRequest) async throws -> GeneratedRoute {
         switch request.shape {
         case .loop:
+            if let area = request.area {
+                return try await generateRoaming(request, finish: nil, area: area)
+            }
             return try await generateLoop(request)
         case .startToFinish:
             guard let finish = request.finish else { throw RouteGenerationError.missingFinish }
+            if let area = request.area {
+                // With an area, the route roams around it (and past the finish if need be)
+                // to reach the distance, instead of a single detour between the two points.
+                return try await generateRoaming(
+                    request,
+                    finish: finish.distance(from: request.start) < 75 ? nil : finish,
+                    area: area
+                )
+            }
             if finish.distance(from: request.start) < 75 {
                 // Start and finish are in the same place, so this is really a loop.
                 var loopRequest = request
@@ -281,6 +293,181 @@ struct RouteGenerator {
         let difference = (areaBearing - lineBearing + 540).truncatingRemainder(dividingBy: 360) - 180
         // detourWaypoints turns by +90 · side, so a positive side is clockwise of the line.
         return difference >= 0 ? 1 : -1
+    }
+
+    // MARK: - Roaming an area
+
+    /// Runs laps around the inside of the area until the distance is reached, then heads to the
+    /// finish (or back to the start for a loop). Each lap sits a little further in from the edge,
+    /// so longer runs cover more of the area instead of repeating the same streets.
+    private func generateRoaming(
+        _ request: RouteGenerationRequest,
+        finish: CLLocation?,
+        area: RunArea
+    ) async throws -> GeneratedRoute {
+        let start = request.start.plannerPoint
+        let end = finish?.plannerPoint ?? start
+        let target = request.targetMeters
+
+        if finish != nil {
+            let direct = try await service.route(through: [start, end], attemptsPerLeg: 2)
+            if direct.locations.count > 1, direct.distanceMeters >= target * (1 - toleranceFraction) {
+                let candidate = Candidate(waypoints: [start, end], route: direct, target: target, area: area)
+                return makeResult(
+                    candidate,
+                    target: target,
+                    laps: 1,
+                    directPathIsLongerThanTarget: direct.distanceMeters > target + toleranceMeters
+                )
+            }
+        }
+
+        let sequence = roamingSequence(area: area, from: start.coordinate, variation: request.variation, target: target)
+        guard !sequence.isEmpty else { throw RouteGenerationError.noRoute }
+
+        // Walking paths wind, so straight lines between the points cover less than the route will.
+        var pathFactor = 1.3
+        var triedCounts = Set<Int>()
+        var best: Candidate?
+
+        for _ in 0..<3 {
+            try Task.checkCancellation()
+            let count = Self.pointCount(
+                along: sequence,
+                from: start,
+                to: end,
+                straightTarget: target / pathFactor
+            )
+            guard triedCounts.insert(count).inserted else { break }
+
+            let waypoints: [CLLocation] = [start] + Array(sequence.prefix(count)) + [end]
+            let route = try await service.route(through: waypoints, attemptsPerLeg: 2)
+            let candidate = Candidate(waypoints: waypoints, route: route, target: target, area: area)
+            if best.map({ candidate.score < $0.score }) ?? true {
+                best = candidate
+            }
+            if candidate.isCloseEnough(
+                toleranceFraction: toleranceFraction,
+                toleranceMeters: max(toleranceMeters, target * 0.06),
+                areaToleranceFraction: 0.15
+            ) {
+                break
+            }
+            let straight = waypoints.routeDistanceMeters
+            if route.distanceMeters > 0, straight > 0 {
+                pathFactor = min(max(route.distanceMeters / straight, 1), 3)
+            }
+        }
+
+        guard let best, best.route.locations.count > 1 else { throw RouteGenerationError.noRoute }
+        return makeResult(best, target: target, laps: 1, directPathIsLongerThanTarget: false)
+    }
+
+    /// Points around the inside of the area, lap after lap, starting near `origin`.
+    private func roamingSequence(
+        area: RunArea,
+        from origin: CLLocationCoordinate2D,
+        variation: Int,
+        target: Double
+    ) -> [CLLocation] {
+        let perimeter = area.perimeterMeters
+        guard perimeter > 0 else { return [] }
+
+        let pointsPerLap = min(max(Int(perimeter / 500), 5), 9)
+        // Try Another changes direction, then how far in from the edge the laps sit.
+        let reversed = !variation.isMultiple(of: 2)
+        let firstInset = 0.12 + 0.08 * Double((variation / 2) % 3)
+        let insets = [firstInset, firstInset + 0.25, firstInset + 0.45]
+        let rings = insets.map { inset -> [CLLocation] in
+            var ring = ringPoints(area: area, count: pointsPerLap, inset: inset)
+            if reversed { ring.reverse() }
+            return Self.rotated(ring, toStartNearest: origin)
+        }
+        guard rings.contains(where: { !$0.isEmpty }) else { return [] }
+
+        var sequence: [CLLocation] = []
+        var straightLength = 0.0
+        var lap = 0
+        let maximumPoints = 48
+        while straightLength < target * 1.2, sequence.count < maximumPoints {
+            for point in rings[lap % rings.count] where sequence.count < maximumPoints {
+                if let last = sequence.last {
+                    straightLength += last.distance(from: point)
+                }
+                sequence.append(point)
+            }
+            lap += 1
+        }
+        return sequence
+    }
+
+    /// `count` points spaced evenly along the area's edge, each moved `inset` of the way towards its middle.
+    private func ringPoints(area: RunArea, count: Int, inset: Double) -> [CLLocation] {
+        let outline = (area.coordinates + [area.coordinates[0]]).map {
+            CLLocation(latitude: $0.latitude, longitude: $0.longitude)
+        }
+        let perimeter = outline.routeDistanceMeters
+        let middle = area.interiorPoint
+        let spacing = perimeter / Double(count)
+
+        var points: [CLLocation] = []
+        var travelled = 0.0
+        var nextMark = 0.0
+        for (a, b) in zip(outline, outline.dropFirst()) {
+            let length = a.distance(from: b)
+            while nextMark <= travelled + length, points.count < count {
+                let t = length > 0 ? (nextMark - travelled) / length : 0
+                let edge = CLLocationCoordinate2D(
+                    latitude: a.coordinate.latitude + (b.coordinate.latitude - a.coordinate.latitude) * t,
+                    longitude: a.coordinate.longitude + (b.coordinate.longitude - a.coordinate.longitude) * t
+                )
+                var moved = CLLocationCoordinate2D(
+                    latitude: edge.latitude + (middle.latitude - edge.latitude) * inset,
+                    longitude: edge.longitude + (middle.longitude - edge.longitude) * inset
+                )
+                if !area.contains(moved) {
+                    moved = area.clamped(moved, toward: middle)
+                }
+                points.append(CLLocation(coordinate: moved))
+                nextMark += spacing
+            }
+            travelled += length
+        }
+        return points
+    }
+
+    private static func rotated(_ ring: [CLLocation], toStartNearest origin: CLLocationCoordinate2D) -> [CLLocation] {
+        let here = CLLocation(latitude: origin.latitude, longitude: origin.longitude)
+        guard let nearest = ring.indices.min(by: { ring[$0].distance(from: here) < ring[$1].distance(from: here) }) else {
+            return ring
+        }
+        return Array(ring[nearest...] + ring[..<nearest])
+    }
+
+    /// How many points of `sequence` to visit so the straight-line length from start, through
+    /// them, to the end comes closest to `straightTarget`. At least one point is always used.
+    private static func pointCount(
+        along sequence: [CLLocation],
+        from start: CLLocation,
+        to end: CLLocation,
+        straightTarget: Double
+    ) -> Int {
+        var bestCount = 1
+        var bestError = Double.greatestFiniteMagnitude
+        var travelled = 0.0
+        var previous = start
+        for (index, point) in sequence.enumerated() {
+            travelled += previous.distance(from: point)
+            previous = point
+            let total = travelled + point.distance(from: end)
+            let error = abs(total - straightTarget)
+            if error < bestError {
+                bestError = error
+                bestCount = index + 1
+            }
+            if travelled > straightTarget * 1.5 { break }
+        }
+        return bestCount
     }
 
     // MARK: - Helpers
