@@ -16,6 +16,8 @@ struct RouteGenerationRequest {
     var targetMeters: Double
     /// Changes the direction the route heads out in, so "Try Another" gives a different route.
     var variation: Int
+    /// When set, shaping points stay inside this area and routes that leave it score worse.
+    var area: RunArea? = nil
 }
 
 struct GeneratedRoute {
@@ -24,6 +26,11 @@ struct GeneratedRoute {
     let targetMeters: Double
     /// True when even the most direct path between start and finish is longer than the target.
     let directPathIsLongerThanTarget: Bool
+    /// More than 1 when the area is too small for the whole distance in one loop, so the
+    /// route is one lap and running it this many times reaches the target.
+    let laps: Int
+    /// The share of the route outside the drawn area, or nil when no area was used or it stayed inside.
+    let fractionOutsideArea: Double?
 
     var distanceMeters: Double { route.distanceMeters }
 }
@@ -43,7 +50,7 @@ enum RouteGenerationError: LocalizedError {
 }
 
 /// Builds a walking route of roughly a target distance from a start point, either as a loop
-/// back to the start or between a start and a finish.
+/// back to the start or between a start and a finish, optionally kept inside a drawn area.
 ///
 /// It places a few shaping points around the start (or beside the line from start to finish),
 /// routes through them on walking paths, then grows or shrinks the shape until the distance
@@ -54,7 +61,8 @@ struct RouteGenerator {
     /// Close enough when within this share of the target, or within `toleranceMeters`.
     var toleranceFraction: Double = 0.05
     var toleranceMeters: Double = 150
-    var maxAttempts = 4
+    /// Close enough on area when at most this share of the route leaves it.
+    var areaToleranceFraction: Double = 0.05
 
     func generate(_ request: RouteGenerationRequest) async throws -> GeneratedRoute {
         switch request.shape {
@@ -66,8 +74,7 @@ struct RouteGenerator {
                 // Start and finish are in the same place, so this is really a loop.
                 var loopRequest = request
                 loopRequest.shape = .loop
-                let loop = try await generateLoop(loopRequest)
-                return loop
+                return try await generateLoop(loopRequest)
             }
             return try await generateStartToFinish(request, finish: finish)
         }
@@ -77,33 +84,54 @@ struct RouteGenerator {
 
     private func generateLoop(_ request: RouteGenerationRequest) async throws -> GeneratedRoute {
         let start = request.start.plannerPoint
-        let target = request.targetMeters
+        let area = request.area
+
+        // A loop can't be much longer than the area's edge, so a long run in a small area
+        // becomes one lap to repeat.
+        var laps = 1
+        var lapTarget = request.targetMeters
+        if let area {
+            let longestLap = max(area.perimeterMeters * 0.95, 400)
+            if lapTarget > longestLap {
+                laps = Int((request.targetMeters / longestLap).rounded(.up))
+                lapTarget = request.targetMeters / Double(laps)
+            }
+        }
+
         // Walking paths are rarely straight, so aim the straight-line outline a bit short.
-        var outlineLength = target / 1.25
+        var outlineLength = lapTarget / 1.25
         var bearingOffset = 0.0
         var best: Candidate?
+        let anchor = loopAnchor(start: start, area: area)
 
-        for _ in 0..<maxAttempts {
+        for _ in 0..<attempts(for: area) {
             try Task.checkCancellation()
-            let bearing = Self.baseBearing(for: request.variation) + bearingOffset
-            let waypoints = loopWaypoints(start: start, outlineLength: outlineLength, bearing: bearing)
+            let bearing = baseBearing(start: start, area: area, variation: request.variation) + bearingOffset
+            var waypoints = loopWaypoints(start: start, outlineLength: outlineLength, bearing: bearing)
+            if let area {
+                waypoints = keep(waypoints, inside: area, toward: anchor)
+            }
             let route = try await service.route(through: waypoints, attemptsPerLeg: 2)
-            let candidate = Candidate(waypoints: waypoints, route: route, target: target)
+            let candidate = Candidate(waypoints: waypoints, route: route, target: lapTarget, area: area)
             if best.map({ candidate.score < $0.score }) ?? true {
                 best = candidate
             }
-            if candidate.isCloseEnough(toleranceFraction: toleranceFraction, toleranceMeters: toleranceMeters) {
+            if candidate.isCloseEnough(
+                toleranceFraction: toleranceFraction,
+                toleranceMeters: toleranceMeters,
+                areaToleranceFraction: areaToleranceFraction
+            ) {
                 break
             }
-            if route.straightLegCount > 0 {
-                // Part of the outline landed somewhere without paths, so turn it a little.
-                bearingOffset += 40
+            if route.straightLegCount > 0 || candidate.outsideFraction > areaToleranceFraction {
+                // Part of the outline landed somewhere without paths or outside the area, so turn it.
+                bearingOffset += area == nil ? 40 : 30
             }
-            outlineLength = Self.adjusted(outlineLength, actual: route.distanceMeters, target: target)
+            outlineLength = Self.adjusted(outlineLength, actual: route.distanceMeters, target: lapTarget)
         }
 
         guard let best, best.route.locations.count > 1 else { throw RouteGenerationError.noRoute }
-        return makeResult(best, target: target, directPathIsLongerThanTarget: false)
+        return makeResult(best, target: request.targetMeters, laps: laps, directPathIsLongerThanTarget: false)
     }
 
     /// The start plus three points spaced around a circle that passes through the start.
@@ -118,47 +146,81 @@ struct RouteGenerator {
         return [start] + corners + [start]
     }
 
+    /// Where shaping points are pulled towards when they fall outside the area.
+    private func loopAnchor(start: CLLocation, area: RunArea?) -> CLLocationCoordinate2D {
+        guard let area else { return start.coordinate }
+        return area.contains(start.coordinate) ? start.coordinate : area.interiorPoint
+    }
+
+    /// Which way the loop heads out. Inside an area it heads into the area and later tries
+    /// swing either side of that; elsewhere tries spread around the compass.
+    private func baseBearing(start: CLLocation, area: RunArea?, variation: Int) -> Double {
+        guard let area else {
+            return (Double(variation) * 137.508).truncatingRemainder(dividingBy: 360)
+        }
+        let towardArea = start.coordinate.bearing(to: area.interiorPoint)
+        let swings: [Double] = [0, 45, -45, 90, -90, 135, -135, 180]
+        return towardArea + swings[variation % swings.count]
+    }
+
     // MARK: - Start to finish
 
     private func generateStartToFinish(_ request: RouteGenerationRequest, finish: CLLocation) async throws -> GeneratedRoute {
         let start = request.start.plannerPoint
         let end = finish.plannerPoint
         let target = request.targetMeters
+        let area = request.area
 
         let direct = try await service.route(through: [start, end], attemptsPerLeg: 2)
-        let directCandidate = Candidate(waypoints: [start, end], route: direct, target: target)
+        let directCandidate = Candidate(waypoints: [start, end], route: direct, target: target, area: area)
         if direct.locations.count > 1,
            direct.distanceMeters >= target * (1 - toleranceFraction) {
             // The shortest way is already as long as asked for, so there's nothing to add.
-            return makeResult(directCandidate, target: target, directPathIsLongerThanTarget: direct.distanceMeters > target + toleranceMeters)
+            return makeResult(
+                directCandidate,
+                target: target,
+                laps: 1,
+                directPathIsLongerThanTarget: direct.distanceMeters > target + toleranceMeters
+            )
         }
 
         let straightDistance = start.distance(from: end)
         let pathFactor = min(max(direct.distanceMeters / max(straightDistance, 1), 1.1), 1.6)
-        let side: Double = request.variation.isMultiple(of: 2) ? 1 : -1
+        var attemptSide: Double = request.variation.isMultiple(of: 2) ? 1 : -1
+        if let area, request.variation < 2 {
+            // Start on the side of the line where more of the area is.
+            attemptSide = preferredSide(start: start, finish: end, area: area) * (request.variation == 0 ? 1 : -1)
+        }
         var outlineLength = target / pathFactor
         var best: Candidate? = directCandidate.route.locations.count > 1 ? directCandidate : nil
-        var attemptSide = side
+        let anchor = detourAnchor(start: start, finish: end, area: area)
 
-        for _ in 0..<maxAttempts {
+        for _ in 0..<attempts(for: area) {
             try Task.checkCancellation()
-            let waypoints = detourWaypoints(
+            var waypoints = detourWaypoints(
                 start: start,
                 finish: end,
                 outlineLength: outlineLength,
                 side: attemptSide,
                 variation: request.variation
             )
+            if let area {
+                waypoints = keep(waypoints, inside: area, toward: anchor)
+            }
             let route = try await service.route(through: waypoints, attemptsPerLeg: 2)
-            let candidate = Candidate(waypoints: waypoints, route: route, target: target)
+            let candidate = Candidate(waypoints: waypoints, route: route, target: target, area: area)
             if best.map({ candidate.score < $0.score }) ?? true {
                 best = candidate
             }
-            if candidate.isCloseEnough(toleranceFraction: toleranceFraction, toleranceMeters: toleranceMeters) {
+            if candidate.isCloseEnough(
+                toleranceFraction: toleranceFraction,
+                toleranceMeters: toleranceMeters,
+                areaToleranceFraction: areaToleranceFraction
+            ) {
                 break
             }
-            if route.straightLegCount > 0 {
-                // That side ran into somewhere without paths, so try the other side.
+            if route.straightLegCount > 0 || candidate.outsideFraction > areaToleranceFraction {
+                // That side ran into somewhere without paths or outside the area, so try the other side.
                 attemptSide = -attemptSide
             }
             outlineLength = max(
@@ -168,7 +230,7 @@ struct RouteGenerator {
         }
 
         guard let best, best.route.locations.count > 1 else { throw RouteGenerationError.noRoute }
-        return makeResult(best, target: target, directPathIsLongerThanTarget: false)
+        return makeResult(best, target: target, laps: 1, directPathIsLongerThanTarget: false)
     }
 
     /// Shaping points beside the line from start to finish that make the outline `outlineLength` long.
@@ -203,31 +265,80 @@ struct RouteGenerator {
         return [start, CLLocation(coordinate: first), CLLocation(coordinate: second), finish]
     }
 
+    private func detourAnchor(start: CLLocation, finish: CLLocation, area: RunArea?) -> CLLocationCoordinate2D {
+        let middle = CLLocationCoordinate2D(
+            latitude: (start.coordinate.latitude + finish.coordinate.latitude) / 2,
+            longitude: (start.coordinate.longitude + finish.coordinate.longitude) / 2
+        )
+        guard let area else { return middle }
+        return area.contains(middle) ? middle : area.interiorPoint
+    }
+
+    /// The side (as used by `detourWaypoints`) of the start-to-finish line that holds the area's middle.
+    private func preferredSide(start: CLLocation, finish: CLLocation, area: RunArea) -> Double {
+        let lineBearing = start.coordinate.bearing(to: finish.coordinate)
+        let areaBearing = start.coordinate.bearing(to: area.interiorPoint)
+        let difference = (areaBearing - lineBearing + 540).truncatingRemainder(dividingBy: 360) - 180
+        // detourWaypoints turns by +90 · side, so a positive side is clockwise of the line.
+        return difference >= 0 ? 1 : -1
+    }
+
     // MARK: - Helpers
+
+    private func attempts(for area: RunArea?) -> Int {
+        area == nil ? 4 : 6
+    }
+
+    /// Pulls shaping points that fall outside the area back inside it. The start and finish stay put.
+    private func keep(_ waypoints: [CLLocation], inside area: RunArea, toward anchor: CLLocationCoordinate2D) -> [CLLocation] {
+        guard waypoints.count > 2 else { return waypoints }
+        var kept = waypoints
+        for index in 1..<(waypoints.count - 1) {
+            let clamped = area.clamped(waypoints[index].coordinate, toward: anchor)
+            kept[index] = CLLocation(coordinate: clamped)
+        }
+        return kept
+    }
 
     private struct Candidate {
         let waypoints: [CLLocation]
         let route: PlannedWalkingRoute
         let target: Double
+        let outsideFraction: Double
+
+        init(waypoints: [CLLocation], route: PlannedWalkingRoute, target: Double, area: RunArea?) {
+            self.waypoints = waypoints
+            self.route = route
+            self.target = target
+            self.outsideFraction = area?.fractionOutside(route.locations) ?? 0
+        }
 
         var error: Double { abs(route.distanceMeters - target) }
 
-        /// Lower is better; legs that cut straight across count heavily against a candidate.
+        /// Lower is better; straight legs and time outside the area count heavily against a candidate.
         var score: Double {
             guard route.locations.count > 1 else { return .infinity }
-            return error + Double(route.straightLegCount) * target * 0.5
+            return error
+                + Double(route.straightLegCount) * target * 0.5
+                + outsideFraction * target * 1.5
         }
 
-        func isCloseEnough(toleranceFraction: Double, toleranceMeters: Double) -> Bool {
+        func isCloseEnough(toleranceFraction: Double, toleranceMeters: Double, areaToleranceFraction: Double) -> Bool {
             route.straightLegCount == 0
                 && route.locations.count > 1
+                && outsideFraction <= areaToleranceFraction
                 && (error <= target * toleranceFraction || error <= toleranceMeters)
         }
     }
 
     /// Moves the shaping points onto the paths the route actually uses, so markers sit on the
     /// route, and caches the legs between them so the map doesn't ask for directions again.
-    private func makeResult(_ candidate: Candidate, target: Double, directPathIsLongerThanTarget: Bool) -> GeneratedRoute {
+    private func makeResult(
+        _ candidate: Candidate,
+        target: Double,
+        laps: Int,
+        directPathIsLongerThanTarget: Bool
+    ) -> GeneratedRoute {
         let legs = candidate.route.legs
         var waypoints = candidate.waypoints
 
@@ -246,7 +357,9 @@ struct RouteGenerator {
             waypoints: waypoints,
             route: candidate.route,
             targetMeters: target,
-            directPathIsLongerThanTarget: directPathIsLongerThanTarget
+            directPathIsLongerThanTarget: directPathIsLongerThanTarget,
+            laps: laps,
+            fractionOutsideArea: candidate.outsideFraction > 0 ? candidate.outsideFraction : nil
         )
     }
 
@@ -255,11 +368,6 @@ struct RouteGenerator {
         guard actual > 0 else { return outlineLength }
         let ratio = min(max(target / actual, 0.5), 2)
         return outlineLength * ratio
-    }
-
-    /// Spreads successive variations around the compass using the golden angle.
-    private static func baseBearing(for variation: Int) -> Double {
-        (Double(variation) * 137.508).truncatingRemainder(dividingBy: 360)
     }
 }
 
